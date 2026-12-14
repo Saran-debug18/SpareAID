@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   codeSchema,
   designationSchema,
+  dimensionMmSchema,
   idSchema,
   paginationSchema,
 } from "./common";
@@ -20,6 +21,10 @@ export const inventoryCreateSchema = z
     holderCode: codeSchema.optional(),
     designation: designationSchema,
     manufacturer: z.string().trim().min(1, "Enter the manufacturer.").max(160),
+    /** Optional boundary dimensions. Unstated values stay NULL. */
+    boreMm: dimensionMmSchema,
+    outerDiameterMm: dimensionMmSchema,
+    widthMm: dimensionMmSchema,
     manufacturerPartNumber: z.string().trim().max(120).optional(),
     description: z.string().trim().max(2000).optional(),
     condition: z.nativeEnum(PartCondition).default(PartCondition.NEW),

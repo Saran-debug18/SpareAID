@@ -15,6 +15,8 @@
     "db:studio": "node scripts/prisma.mjs studio",
     "db:check": "node scripts/check-db.mjs",
     "test:api": "node --test tests/api.integration.test.mjs",
+    "test:api:matching": "node --test tests/api.matching.test.mjs",
+    "test:matching-service": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching-service/service.test.ts",
     "test:matching": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/dev.test.ts",
     "test:matching:heldout": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/heldout.test.ts",
     "test:matching:attributes": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/attributes.test.ts",

@@ -1,12 +1,16 @@
 import { RequestStatus, RequestUrgency } from "@prisma/client";
 import { z } from "zod";
-import { designationSchema, paginationSchema } from "./common";
+import { designationSchema, dimensionMmSchema, paginationSchema } from "./common";
 
 /** Body for POST /api/requests. */
 export const spareRequestCreateSchema = z
   .object({
     designation: designationSchema,
     manufacturer: z.string().trim().max(160).optional(),
+    /** Optional boundary dimensions. Without them a candidate cannot reach T1. */
+    boreMm: dimensionMmSchema,
+    outerDiameterMm: dimensionMmSchema,
+    widthMm: dimensionMmSchema,
     quantity: z.coerce
       .number({ invalid_type_error: "Enter a whole number." })
       .int("Quantity must be a whole number.")

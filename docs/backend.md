@@ -8,7 +8,14 @@ and five API routes. The existing pages and the landing page are unchanged.
 The deterministic bearing matching engine lives in `src/lib/matching/`. It is
 pure TypeScript and has no Prisma or API dependency. Read
 [docs/matching.md](./matching.md) for the parser, the tiers and the limits.
-No API route, page or database record calls it yet.
+
+## Request-to-match integration
+
+The engine is now called by `src/lib/matching-service/` through an explicit
+adapter, exposed at `GET` and `POST /api/requests/[id]/matches`, and shown on
+`/requests/[id]/matches`. Read
+[docs/matching-integration.md](./matching-integration.md) for the adapter
+mapping, the response shape, the T3 gate and the tests.
 
 ## What this milestone does NOT include
 
@@ -198,9 +205,11 @@ PostgreSQL `CHECK` constraints. The `CHECK` constraints are not represented in
 `prisma/schema.prisma`; PostgreSQL enforces them, and the API checks the same
 rules in Zod.
 
-**Status: generated, not applied.** There was no reachable PostgreSQL server, so
-`prisma migrate deploy` and `prisma migrate status` could not connect. Apply the
-migration once a database is available:
+**Status: applied.** Both migrations are applied to the Supabase project used
+for development: `20261213090000_init` and
+`20261214120000_matching_dimensions` (nullable `boreMm`, `outerDiameterMm` and
+`widthMm` on `InventoryItem` and `SpareRequest`, with positive-value checks).
+`npm run db:status` reports the schema as up to date.
 
 ```bash
 npm run db:check
@@ -273,9 +282,11 @@ All routes use the Node.js runtime and are dynamic. All return JSON.
 | --- | --- | --- | --- |
 | GET | `/api/health` | none | Runs `SELECT 1`. 200 when the database answers, 503 when it does not. |
 | GET | `/api/inventory` | `holderId`, `holderCode`, `designation`, `needsCheck=true`, `staleAfterDays`, `page`, `pageSize` | Paginated list with holder summary and `availableQuantity`. |
-| POST | `/api/inventory` | `holderId` or `holderCode`, `designation`, `manufacturer`, optional part number, description, condition, bin, quantities, `lastVerifiedAt`, `lastVerifiedBy` | Creates the record and an audit log row in one transaction. |
+| POST | `/api/inventory` | `holderId` or `holderCode`, `designation`, `manufacturer`, optional part number, description, condition, bin, quantities, `lastVerifiedAt`, `lastVerifiedBy`, optional `boreMm`, `outerDiameterMm`, `widthMm` | Creates the record and an audit log row in one transaction. |
 | GET | `/api/requests` | `status`, `urgency`, `designation`, `requesterEmail`, `page`, `pageSize` | Paginated list with requester and counts. |
-| POST | `/api/requests` | `designation`, `quantity`, `urgency`, `requesterEmail`, optional manufacturer, line, notes, `neededBy`, `requesterName` | Creates the request and an audit log row. Status starts at `SOURCING`. Does not run matching. |
+| POST | `/api/requests` | `designation`, `quantity`, `urgency`, `requesterEmail`, optional manufacturer, line, notes, `neededBy`, `requesterName`, optional `boreMm`, `outerDiameterMm`, `widthMm` | Creates the request and an audit log row. Status starts at `SOURCING`. Does not run matching. |
+| GET | `/api/requests/[id]/matches` | `staleAfterDays` (1–3650, default 90) | Runs MA-1.2 on eligible stock. Returns T1/T2, T3 pending acknowledgement, T4 and rejected groups. Never reserves stock. |
+| POST | `/api/requests/[id]/matches` | `{ acknowledged: true, note? }` | Records the T3 acknowledgement in `AuditLog` and returns the T3 candidates as ranked. |
 
 ### Validation
 
@@ -327,10 +338,9 @@ These parts still use fixed demo data and do not read the database:
   sourcing chart (`lib/spareaid-data.ts`).
 - Request form. It does not submit to `/api/requests`; it opens a fixed demo
   match set.
-- Match results, including all T1–T4 candidates and the rejected `6206-2RS`
-  panel. No manufacturer equivalence is stored.
 - Verification console and transcripts.
 - Inventory browser and import placeholders.
 - Reservations, activity log and settings.
 
-Connecting the pages to these endpoints is a later milestone.
+`/requests/[id]/matches` now reads the API and the database. It has no demo
+fallback. Connecting the remaining pages is a later milestone.

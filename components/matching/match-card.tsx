@@ -1,27 +1,37 @@
 import Link from "next/link";
-import {
-  BadgeCheck,
-  Clock3,
-  FileWarning,
-  MapPin,
-  ShieldQuestion,
-} from "lucide-react";
+import { BadgeCheck, Clock3, FileWarning, MapPin, ShieldQuestion } from "lucide-react";
 import { btn } from "@/components/app/button-styles";
 import { StatusPill } from "@/components/app/status-pill";
 import { AttributeTable } from "@/components/matching/attribute-table";
-import { tierMeta, type MatchRecord } from "@/lib/spareaid-data";
+import { tierMeta } from "@/components/matching/tier-meta";
+import type { CandidateDto } from "@/src/lib/matching-service/dto";
+
+function conditionLabel(condition: string): string {
+  switch (condition) {
+    case "NEW":
+      return "New";
+    case "USED":
+      return "Used";
+    case "REFURBISHED":
+      return "Refurbished";
+    default:
+      return condition;
+  }
+}
 
 export function MatchCard({
-  match,
-  requestedQty,
+  candidate,
   position,
+  acknowledged = false,
 }: {
-  match: MatchRecord;
-  requestedQty: number;
+  candidate: CandidateDto;
   position?: number;
+  acknowledged?: boolean;
 }) {
-  const short = match.quantity < requestedQty;
-  const unverified = match.tier === "T4";
+  const meta = tierMeta[candidate.tier];
+  const unverified = candidate.tier === "T4";
+  const short = candidate.availability.availableQuantity <= 0;
+  const stale = candidate.freshness.stale;
 
   return (
     <article
@@ -32,7 +42,7 @@ export function MatchCard({
       <header className="flex flex-wrap items-start justify-between gap-3 border-b border-charcoal/15 px-4 py-3.5 sm:px-5">
         <div className="flex min-w-0 items-start gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center border border-charcoal/25 font-mono text-[10px] tracking-label text-charcoal">
-            {match.tier}
+            {candidate.tier}
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
@@ -42,31 +52,35 @@ export function MatchCard({
                 </span>
               ) : null}
               <h3 className="font-display text-2xl uppercase leading-none tracking-wide sm:text-[28px]">
-                {match.designation}
+                {candidate.designation}
               </h3>
             </div>
             <p className="mt-1.5 text-[11px] text-charcoal/55">
-              {match.manufacturer} · {match.condition}
+              {candidate.holder.code} · {candidate.holder.name} ·{" "}
+              {conditionLabel(candidate.availability.condition)}
             </p>
+            {(candidate.holder.area || candidate.holder.city) ? (
+              <p className="mt-1 flex items-center gap-1.5 text-[11px] text-charcoal/50">
+                <MapPin aria-hidden="true" className="h-3 w-3 shrink-0 text-charcoal/35" />
+                {[candidate.holder.area, candidate.holder.city, candidate.holder.country]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            ) : null}
           </div>
         </div>
 
         <div className="text-right">
           <p className="font-display text-2xl leading-none tracking-tightest">
-            {match.quantity}
+            {candidate.availability.availableQuantity}
             <span className="ml-1 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
               pcs
             </span>
           </p>
-          {short ? (
-            <p className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-safety-ink">
-              Below request
-            </p>
-          ) : (
-            <p className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              In stock
-            </p>
-          )}
+          <p className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+            confirmed {candidate.availability.confirmedQuantity} · reserved{" "}
+            {candidate.availability.reservedQuantity}
+          </p>
         </div>
       </header>
 
@@ -74,36 +88,48 @@ export function MatchCard({
         <dl className="space-y-2 px-4 py-3.5 sm:px-5">
           <div className="flex items-baseline justify-between gap-3">
             <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              Holder
+              Stock record
             </dt>
             <dd className="font-mono text-[10px] uppercase tracking-label text-charcoal">
-              {match.holder}
-            </dd>
-          </div>
-          <div className="flex items-start justify-between gap-3">
-            <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              Location
-            </dt>
-            <dd className="flex items-center gap-1.5 text-right text-[11px] text-charcoal/70">
-              <MapPin aria-hidden="true" className="h-3 w-3 shrink-0 text-charcoal/35" />
-              {match.area}
+              {candidate.inventoryItemId.slice(0, 12)}
             </dd>
           </div>
           <div className="flex items-baseline justify-between gap-3">
             <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              Travel
-            </dt>
-            <dd className="flex items-center gap-1.5 text-[11px] text-charcoal/70">
-              <Clock3 aria-hidden="true" className="h-3 w-3 text-charcoal/35" />
-              {match.distanceKm} km · est. {match.travelMinutes} min
-            </dd>
-          </div>
-          <div className="flex items-baseline justify-between gap-3">
-            <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              Last inventory update
+              Last physical check
             </dt>
             <dd className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
-              {match.updatedAt}
+              {candidate.freshness.lastVerifiedAt
+                ? new Date(candidate.freshness.lastVerifiedAt).toISOString().slice(0, 10)
+                : "Never checked"}
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-3">
+            <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+              Freshness
+            </dt>
+            <dd className="text-right">
+              {stale ? (
+                <StatusPill tone="pending">
+                  <Clock3 aria-hidden="true" className="h-2.5 w-2.5" />
+                  {candidate.freshness.ageDays} days · needs check
+                </StatusPill>
+              ) : (
+                <StatusPill tone="positive">
+                  <BadgeCheck aria-hidden="true" className="h-2.5 w-2.5" />
+                  Checked
+                </StatusPill>
+              )}
+            </dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-3">
+            <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+              Availability
+            </dt>
+            <dd className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
+              {candidate.freshness.confirmedAvailability
+                ? "Physically checked"
+                : "Not confirmed"}
             </dd>
           </div>
         </dl>
@@ -113,49 +139,53 @@ export function MatchCard({
             Why this tier
           </p>
           <p className="mt-1.5 text-[12px] leading-snug text-charcoal">
-            {match.verdict}
+            {candidate.reason.message}
           </p>
 
-          {match.evidence ? (
+          {candidate.evidence ? (
             <div className="mt-3 border border-charcoal/15 bg-ivory/60 px-2.5 py-2">
               <p className="flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/55">
                 <BadgeCheck aria-hidden="true" className="h-3 w-3 text-safety-ink" />
-                {match.evidence.title}
+                {candidate.evidence.sourceName}
               </p>
               <p className="mt-1 text-[10px] leading-relaxed text-charcoal/50">
-                {match.evidence.detail}
-              </p>
-              <p className="mt-1.5 font-mono text-[7px] uppercase tracking-label text-charcoal/35">
-                Illustrative source / demo data
+                {candidate.evidence.publishedBy} · read {candidate.evidence.retrievedAt}
               </p>
             </div>
-          ) : (
+          ) : null}
+
+          {candidate.missing.length > 0 ? (
             <div className="mt-3 border border-dashed border-charcoal/25 px-2.5 py-2">
               <p className="flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/55">
                 <FileWarning aria-hidden="true" className="h-3 w-3" />
-                No source attached
+                Not stated
               </p>
               <p className="mt-1 text-[10px] leading-relaxed text-charcoal/45">
-                The claim cannot be traced. This record is not a recommendation.
+                {candidate.missing.join(", ")}. Missing data is not equality.
               </p>
             </div>
-          )}
+          ) : null}
         </div>
       </div>
 
       <div className="px-4 py-3.5 sm:px-5">
         <AttributeTable
-          attributes={match.attributes}
-          caption={`Attribute comparison for ${match.designation} against the requested part.`}
+          comparisons={candidate.comparisons}
+          provenance={candidate.provenance}
+          caption={`Attribute comparison for ${candidate.designation} against the requested part.`}
         />
-        <p className="mt-2.5 border-l-2 border-charcoal/15 pl-2.5 text-[11px] leading-relaxed text-charcoal/55">
-          {match.note}
-        </p>
+        {candidate.tier === "T1" ? (
+          <p className="mt-2.5 border-l-2 border-charcoal/15 pl-2.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/40">
+            T1 means the stated attributes agree. It is not a physical
+            interchangeability check.
+          </p>
+        ) : null}
       </div>
 
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-charcoal/15 bg-ivory/40 px-4 py-2.5 sm:px-5">
         <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-          Record {match.id} · {tierMeta[match.tier].short} · demo
+          Record {candidate.inventoryItemId.slice(0, 12)} · {meta.short}
+          {acknowledged ? " · acknowledged" : ""}
         </span>
 
         {unverified ? (
@@ -170,17 +200,8 @@ export function MatchCard({
                 Combine holders
               </span>
             ) : null}
-            <Link
-              href="/verification"
-              className={`${btn.dark} px-3 py-2 text-[9px]`}
-            >
+            <Link href="/verification" className={`${btn.dark} px-3 py-2 text-[9px]`}>
               Request physical check
-            </Link>
-            <Link
-              href="/reservations"
-              className={`${btn.outline} px-3 py-2 text-[9px]`}
-            >
-              Reservations
             </Link>
           </div>
         )}

@@ -130,6 +130,11 @@ model InventoryItem {
   /// Upper-case, whitespace-collapsed designation used for lookup.
   normalizedDesignation  String        @db.VarChar(120)
   manufacturer           String        @db.VarChar(160)
+  /// Boundary dimensions in millimetres, when the holder recorded them.
+  /// NULL means "not recorded". The matching engine never derives these.
+  boreMm                 Int?
+  outerDiameterMm        Int?
+  widthMm                Int?
   manufacturerPartNumber String?       @db.VarChar(120)
   description            String?       @db.Text
   condition              PartCondition @default(NEW)
@@ -169,6 +174,11 @@ model SpareRequest {
   designation           String         @db.VarChar(120)
   normalizedDesignation String         @db.VarChar(120)
   manufacturer          String?        @db.VarChar(160)
+  /// Boundary dimensions in millimetres, when the requester stated them.
+  /// NULL means "not stated". A request with NULL dimensions cannot reach T1.
+  boreMm                Int?
+  outerDiameterMm       Int?
+  widthMm               Int?
   quantity              Int
   urgency               RequestUrgency
   status                RequestStatus  @default(SOURCING)

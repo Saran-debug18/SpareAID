@@ -28,6 +28,19 @@ export const codeSchema = z
   .min(3, "A code needs at least 3 characters.")
   .max(32, "A code can have at most 32 characters.");
 
+/**
+ * An optional boundary dimension in millimetres.
+ *
+ * The matching engine can only compare a dimension that is stated. An empty
+ * value stays undefined and becomes NULL in the database.
+ */
+export const dimensionMmSchema = z.coerce
+  .number({ invalid_type_error: "Enter a whole number of millimetres." })
+  .int("Enter a whole number of millimetres.")
+  .min(1, "A dimension must be 1 mm or more.")
+  .max(5000, "A dimension must be 5000 mm or less.")
+  .optional();
+
 export const paginationSchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
