@@ -28,8 +28,9 @@ const BASE_URL = (
 ).replace(/\/$/, "");
 
 const RUN = Date.now().toString(36).toUpperCase();
-const HOLDER_CODE_MAIN = `WF-${RUN.slice(-4)}`.padStart(7, "W").slice(0, 7);
-const HOLDER_CODE_INACTIVE = `WI-${RUN.slice(-4)}`;
+const RUN_DIGITS = RUN.replace(/[^0-9]/g, "").padStart(4, "7").slice(-4);
+const HOLDER_CODE_MAIN = `WF-${RUN_DIGITS}`;
+const HOLDER_CODE_INACTIVE = `WI-${RUN_DIGITS}`;
 const EMAIL = `workflow+${RUN.toLowerCase()}@spareaid.invalid`;
 
 const db = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL, log: [] });
@@ -165,7 +166,7 @@ describe("holder registration (POST /api/holders)", () => {
       t.skip("ADMIN_TOKEN is not set on this test process; the 503 path is covered above");
       return;
     }
-    const code = `WA-${RUN.slice(-4)}`;
+    const code = `WA-${RUN_DIGITS}`;
     const res = await api("/api/holders", {
       method: "POST",
       headers: { "x-admin-token": token },

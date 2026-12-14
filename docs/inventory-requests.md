@@ -110,12 +110,18 @@ API and the database, then removes every row it created. It covers:
 failure is 503, and an unknown error is a generic 500.
 
 Latest run (dev server against the Supabase project, December 2026):
-`test:api:workflow` 19 passed, 1 skipped (token registration, `ADMIN_TOKEN`
-not set), 0 failed; `test:api-errors` 6/6; `test:api` 7/7;
-`test:api:matching` 16/16; `test:matching` 20/20; `test:matching:heldout`
-20/20; `test:matching:attributes` 13/13; `test:matching:audit` 39/39;
-`test:matching-service` 21/21; `eval:matching` exact on every tier with no
-false positives or negatives. TypeScript and `next build` exit 0.
+`test:api:workflow` 20 passed, 0 skipped, 0 failed — including the
+token-registration test, run with `ADMIN_TOKEN` set in the server
+environment and the same value passed to the test process. When
+`ADMIN_TOKEN` is not set, that one test is skipped and the refusal path
+(401 or 503, never 201) is still covered. A separate direct check confirmed:
+no token gives 401, a wrong token gives 401, the right token creates the
+holder (201); the test holder was then removed. `test:api-errors` 6/6;
+`test:api` 7/7; `test:api:matching` 16/16; `test:matching` 20/20;
+`test:matching:heldout` 20/20; `test:matching:attributes` 13/13;
+`test:matching:audit` 39/39; `test:matching-service` 21/21; `eval:matching`
+exact on every tier with no false positives or negatives. TypeScript and
+`next build` exit 0.
 
 ## Known gaps (blockers, not features)
 
