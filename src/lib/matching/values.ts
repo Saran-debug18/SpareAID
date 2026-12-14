@@ -1,8 +1,17 @@
-import type { AttributeValue } from "./types.ts";
+import type { AttributeValue, ValueProvenance } from "./types.ts";
 
-/** A value that the record states. */
-export function known<T>(value: T, source: string): AttributeValue<T> {
-  return { state: "known", value, source };
+/**
+ * A value that is known.
+ *
+ * Pass `"convention"` only when a written convention gives the value and the
+ * text does not. The default is `"stated"`.
+ */
+export function known<T>(
+  value: T,
+  source: string,
+  provenance: ValueProvenance = "stated",
+): AttributeValue<T> {
+  return { state: "known", value, source, provenance };
 }
 
 /** A value that the record does not state. It is never equal to anything. */
@@ -17,7 +26,12 @@ export function notApplicable<T>(reason: string): AttributeValue<T> {
 
 export function isKnown<T>(
   value: AttributeValue<T>,
-): value is { state: "known"; value: T; source: string } {
+): value is {
+  state: "known";
+  value: T;
+  source: string;
+  provenance: ValueProvenance;
+} {
   return value.state === "known";
 }
 

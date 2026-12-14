@@ -1,0 +1,267 @@
+// SpareAid database schema.
+//
+// Scope: storage foundation only. No Telegram, AI extraction, matching rules or
+// reservation workflow lives in this schema or in the API routes yet.
+//
+// Marketplace evidence for cross-references is intentionally absent. Do not add
+// fictional manufacturer equivalence records to this database.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Runtime connection. On Supabase use the pooler URL (port 6543,
+  // ?pgbouncer=true) so many serverless function instances share connections.
+  url      = env("DATABASE_URL")
+  // Migration connection. On Supabase use the direct URL (port 5432).
+  // Prisma Migrate cannot run schema changes through the transaction pooler.
+  directUrl = env("DIRECT_URL")
+}
+
+// ---------------------------------------------------------------- enums ---
+
+enum UserRole {
+  ENGINEER
+  HOLDER
+  COORDINATOR
+  ADMIN
+}
+
+enum PartCondition {
+  NEW
+  USED
+  REFURBISHED
+}
+
+enum RequestUrgency {
+  LINE_STOPPED
+  PLANNED_MAINTENANCE
+  STOCK_TOP_UP
+}
+
+enum RequestStatus {
+  DRAFT
+  SOURCING
+  VERIFYING
+  RESERVED
+  FULFILLED
+  CLOSED
+  CANCELLED
+}
+
+enum VerificationStatus {
+  PENDING
+  CONFIRMED
+  UNAVAILABLE
+  NEEDS_CLARIFICATION
+  REJECTED
+  TIMED_OUT
+  CANCELLED
+}
+
+enum ReservationStatus {
+  ACTIVE
+  COMPLETED
+  EXPIRED
+  RELEASED
+}
+
+// ---------------------------------------------------------------- models ---
+
+/// An account. Authentication is NOT implemented in this milestone: the API
+/// resolves users by email and this table holds no password or token.
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique @db.VarChar(320)
+  name      String   @db.VarChar(160)
+  role      UserRole @default(ENGINEER)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// A user can be linked to one holder organisation.
+  holderId String? @unique
+  holder   Holder? @relation(fields: [holderId], references: [id], onDelete: SetNull)
+
+  requests  SpareRequest[]
+  auditLogs AuditLog[]
+
+  @@index([role])
+}
+
+/// A company or site that physically stores parts.
+model Holder {
+  id           String   @id @default(cuid())
+  /// Short public reference, for example "DE-0722".
+  code         String   @unique @db.VarChar(32)
+  name         String   @db.VarChar(160)
+  contactName  String?  @db.VarChar(120)
+  contactEmail String?  @db.VarChar(320)
+  phone        String?  @db.VarChar(40)
+  area         String?  @db.VarChar(160)
+  city         String?  @db.VarChar(120)
+  /// ISO 3166-1 alpha-2 code, for example "DE".
+  country      String?  @db.VarChar(2)
+  latitude     Decimal? @db.Decimal(9, 6)
+  longitude    Decimal? @db.Decimal(9, 6)
+  active       Boolean  @default(true)
+  notes        String?  @db.Text
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  users         User[]
+  inventory     InventoryItem[]
+  verifications VerificationRequest[]
+  reservations  Reservation[]
+
+  @@index([active, country])
+  @@index([city])
+}
+
+/// One stock record at one holder. Quantities are separate on purpose:
+/// recorded (what the holder last wrote), confirmed (physically checked) and
+/// reserved (held for a live reservation).
+model InventoryItem {
+  id                     String        @id @default(cuid())
+  holderId               String
+  holder                 Holder        @relation(fields: [holderId], references: [id], onDelete: Cascade)
+  designation            String        @db.VarChar(120)
+  /// Upper-case, whitespace-collapsed designation used for lookup.
+  normalizedDesignation  String        @db.VarChar(120)
+  manufacturer           String        @db.VarChar(160)
+  manufacturerPartNumber String?       @db.VarChar(120)
+  description            String?       @db.Text
+  condition              PartCondition @default(NEW)
+  binLocation            String?       @db.VarChar(60)
+
+  recordedQuantity  Int @default(0)
+  confirmedQuantity Int @default(0)
+  reservedQuantity  Int @default(0)
+
+  /// When the holder last recorded the quantity.
+  recordedAt     DateTime  @default(now())
+  /// Freshness: when a person last checked the shelf.
+  lastVerifiedAt DateTime?
+  lastVerifiedBy String?   @db.VarChar(120)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  verifications VerificationRequest[]
+  reservations  Reservation[]
+
+  @@unique([holderId, normalizedDesignation, manufacturer, condition])
+  @@index([normalizedDesignation])
+  @@index([holderId, updatedAt])
+  @@index([lastVerifiedAt])
+  @@index([condition])
+}
+
+/// A request for a missing part. The matching engine reads this record but is
+/// not part of this schema and must stay independent of Prisma.
+model SpareRequest {
+  id                    String         @id @default(cuid())
+  /// Public reference, for example "SR-2418".
+  reference             String         @unique @db.VarChar(32)
+  requesterId           String
+  requester             User           @relation(fields: [requesterId], references: [id], onDelete: Restrict)
+  designation           String         @db.VarChar(120)
+  normalizedDesignation String         @db.VarChar(120)
+  manufacturer          String?        @db.VarChar(160)
+  quantity              Int
+  urgency               RequestUrgency
+  status                RequestStatus  @default(SOURCING)
+  machineLine           String?        @db.VarChar(160)
+  notes                 String?        @db.Text
+  neededBy              DateTime?
+  closedAt              DateTime?
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+
+  verifications VerificationRequest[]
+  reservations  Reservation[]
+
+  @@index([status, createdAt])
+  @@index([requesterId, createdAt])
+  @@index([normalizedDesignation])
+  @@index([urgency, status])
+}
+
+/// A physical stock check sent to one holder for one request. No message
+/// channel is implemented; records are created through the API only.
+model VerificationRequest {
+  id                   String             @id @default(cuid())
+  /// Public reference, for example "V-0912".
+  reference            String             @unique @db.VarChar(32)
+  requestId            String
+  request              SpareRequest       @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  holderId             String
+  holder               Holder             @relation(fields: [holderId], references: [id], onDelete: Restrict)
+  inventoryItemId      String?
+  inventoryItem        InventoryItem?     @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  status               VerificationStatus @default(PENDING)
+  requestedQuantity    Int
+  confirmedDesignation String?            @db.VarChar(120)
+  confirmedQuantity    Int?
+  confirmedCondition   PartCondition?
+  responseNote         String?            @db.Text
+  /// How the answer reached us. No channel integration exists yet.
+  responseSource       String?            @db.VarChar(40)
+  requestedAt          DateTime           @default(now())
+  respondedAt          DateTime?
+  expiresAt            DateTime
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  @@unique([requestId, holderId])
+  @@index([status, expiresAt])
+  @@index([holderId, createdAt])
+  @@index([inventoryItemId])
+}
+
+/// A time-limited hold on stock. Reservation lifecycle logic is not implemented
+/// in this milestone; the table and expiry fields are ready for it.
+model Reservation {
+  id              String            @id @default(cuid())
+  /// Public reference, for example "RSV-0451".
+  reference       String            @unique @db.VarChar(32)
+  requestId       String
+  request         SpareRequest      @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  holderId        String
+  holder          Holder            @relation(fields: [holderId], references: [id], onDelete: Restrict)
+  inventoryItemId String
+  inventoryItem   InventoryItem     @relation(fields: [inventoryItemId], references: [id], onDelete: Restrict)
+  quantity        Int
+  status          ReservationStatus @default(ACTIVE)
+  holdMinutes     Int               @default(240)
+  expiresAt       DateTime
+  confirmedAt     DateTime?
+  completedAt     DateTime?
+  releasedAt      DateTime?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@index([status, expiresAt])
+  @@index([requestId])
+  @@index([inventoryItemId, status])
+}
+
+/// Append-only event record. Writes happen in the same transaction as the
+/// change they describe. `action` uses dotted strings such as
+/// "inventory.created" so new events need no enum migration.
+model AuditLog {
+  id         String   @id @default(cuid())
+  action     String   @db.VarChar(80)
+  entityType String   @db.VarChar(60)
+  entityId   String   @db.VarChar(64)
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  summary    String   @db.VarChar(300)
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([createdAt])
+}

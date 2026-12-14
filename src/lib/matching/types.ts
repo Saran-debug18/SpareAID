@@ -9,13 +9,30 @@
 export type Tier = "T1" | "T2" | "T3" | "T4";
 
 /**
+ * Where a known value comes from.
+ *
+ * `stated`     the text or the record states the value.
+ * `convention` a written convention gives the value because a code is absent.
+ *
+ * A caller must not present a `convention` value as a value that was written
+ * or measured.
+ */
+export type ValueProvenance = "stated" | "convention";
+
+/**
  * Three-state attribute value.
  *
  * `unknown` means the data does not say. It is never equal to anything,
  * including another `unknown`.
  */
 export type AttributeValue<T> =
-  | { state: "known"; value: T; source: string }
+  | {
+      state: "known";
+      value: T;
+      source: string;
+      /** `stated` when the text states the value, `convention` when it does not. */
+      provenance: ValueProvenance;
+    }
   | { state: "unknown"; reason: string }
   | { state: "not_applicable"; reason: string };
 
@@ -62,9 +79,10 @@ export type ParsedDesignation = {
   unknownSuffixes: SuffixToken[];
   manufacturer: AttributeValue<string>;
   /**
-   * Identity string. It lists every attribute, including the ones implied by
-   * an omitted suffix. Two records with the same canonical string describe the
-   * same part and the same stated attributes.
+   * Identity string. It lists every attribute, including a value that a
+   * written convention gives for an omitted suffix. Two records with the same
+   * canonical string describe the same part and the same attribute values.
+   * Read `seal`, `clearance` and `cage` for the provenance of each value.
    */
   canonical: string | null;
   /** Short form for display: base plus the suffix codes that were written. */

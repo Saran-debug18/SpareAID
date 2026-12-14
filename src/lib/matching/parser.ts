@@ -1,10 +1,15 @@
+import {
+  cageFromDesignation,
+  clearanceFromDesignation,
+  sealFromDesignation,
+} from "./conventions.ts";
 import type {
   AttributeValue,
   ParseIssue,
   ParsedDesignation,
   SuffixToken,
 } from "./types.ts";
-import { isKnown, known, unknown } from "./values.ts";
+import { known, unknown } from "./values.ts";
 
 /**
  * Bearing designation parser.
@@ -150,14 +155,21 @@ function emptyParse(raw: string, reason: string, code: ParseIssue["code"]): Pars
 }
 
 function takeLeadingManufacturer(text: string): { brand: string; rest: string } | null {
-  const match = /^([A-Z0-9&-]{2,16})[\s-]+(.+)$/.exec(text);
-  if (!match) return null;
-  const brand = match[1];
-  const rest = match[2].trim();
-  if (!MANUFACTURER_TOKENS.has(brand)) return null;
-  // A manufacturer alone is not a designation.
-  if (!/\d/.test(rest)) return null;
-  return { brand, rest };
+  const separated = /^([A-Z0-9&-]{2,16})[\s-]+(.+)$/.exec(text);
+  if (separated) {
+    const brand = separated[1];
+    const rest = separated[2].trim();
+    if (MANUFACTURER_TOKENS.has(brand) && /\d/.test(rest)) return { brand, rest };
+  }
+
+  // Messy records often join the brand to the designation: "SKF6205-2RS".
+  // Only a known brand word is removed, and only when digits follow it.
+  const joined = /^([A-Z]{2,16})(\d.*)$/.exec(text);
+  if (joined && MANUFACTURER_TOKENS.has(joined[1])) {
+    return { brand: joined[1], rest: joined[2] };
+  }
+
+  return null;
 }
 
 function classifyToken(code: string): SuffixToken {
@@ -183,17 +195,16 @@ function classifyToken(code: string): SuffixToken {
 /**
  * Pick one value for a suffix class.
  *
- * No suffix means the value that the designation convention implies: an open
- * bearing, normal clearance, standard cage. Two different codes of the same
- * class are an ambiguity, not a value.
+ * No suffix means the value that the documented convention gives, and only
+ * where the convention applies to this bearing type. See conventions.ts.
+ * Two different codes of the same class are an ambiguity, not a value.
  */
 function readSingleCode(
   tokens: SuffixToken[],
-  fallback: string,
-  fallbackSource: string,
+  omitted: () => AttributeValue<string>,
   issues: ParseIssue[],
 ): AttributeValue<string> {
-  if (tokens.length === 0) return known(fallback, fallbackSource);
+  if (tokens.length === 0) return omitted();
   if (tokens.length === 1) {
     return known(tokens[0].code, "suffix code in the designation");
   }
@@ -205,6 +216,12 @@ function readSingleCode(
     ),
   );
   return unknown(`more than one code for the same attribute: ${codes}`);
+}
+
+/** One token per attribute for the canonical identity string. */
+function identityToken(value: AttributeValue<string>): string {
+  if (value.state === "known") return value.value;
+  return value.state === "not_applicable" ? "NA" : "?";
 }
 
 function byCode(a: SuffixToken, b: SuffixToken): number {
@@ -274,22 +291,20 @@ export function parseBearingDesignation(
     );
   }
 
+  const facts = { prefix, digits };
   const seal = readSingleCode(
     classified.filter((token) => token.class === "seal"),
-    "OPEN",
-    "no seal or shield suffix: open bearing by designation convention",
+    () => sealFromDesignation(facts),
     issues,
   );
   const clearance = readSingleCode(
     classified.filter((token) => token.class === "clearance"),
-    "CN",
-    "no clearance suffix: normal clearance by designation convention",
+    () => clearanceFromDesignation(facts),
     issues,
   );
   const cage = readSingleCode(
     classified.filter((token) => token.class === "cage"),
-    "STANDARD",
-    "no cage suffix: standard cage by designation convention",
+    () => cageFromDesignation(facts),
     issues,
   );
 
@@ -299,9 +314,9 @@ export function parseBearingDesignation(
   const sortedUnknown = unknownSuffixes.slice().sort(byCode);
 
   const canonicalParts = [base];
-  canonicalParts.push(isKnown(seal) ? seal.value : "?");
-  canonicalParts.push(isKnown(clearance) ? clearance.value : "?");
-  canonicalParts.push(isKnown(cage) ? cage.value : "?");
+  canonicalParts.push(identityToken(seal));
+  canonicalParts.push(identityToken(clearance));
+  canonicalParts.push(identityToken(cage));
   for (const token of otherSuffixes) canonicalParts.push(token.code);
   for (const token of sortedUnknown) canonicalParts.push(token.code);
 

@@ -16,7 +16,10 @@
     "db:check": "node scripts/check-db.mjs",
     "test:api": "node --test tests/api.integration.test.mjs",
     "test:matching": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/dev.test.ts",
-    "test:matching:heldout": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/heldout.test.ts"
+    "test:matching:heldout": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/heldout.test.ts",
+    "test:matching:attributes": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/attributes.test.ts",
+    "test:matching:audit": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/audit.test.ts",
+    "eval:matching": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/matching-eval.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",

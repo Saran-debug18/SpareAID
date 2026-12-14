@@ -1,4 +1,6 @@
 import { findCrossReference, crossReferenceIssues } from "./evidence.ts";
+import { DIMENSION_FIELDS, resolveDimension } from "./dimensions.ts";
+import type { ResolvedDimension } from "./dimensions.ts";
 import { parseBearingDesignation } from "./parser.ts";
 import type {
   AttributeComparison,
@@ -24,7 +26,7 @@ import { describeValue } from "./values.ts";
  * writes nothing.
  */
 
-export const RULE_SET_VERSION = "MA-1.0";
+export const RULE_SET_VERSION = "MA-1.2";
 
 /** Thrown when the request itself cannot be used. */
 export class MatchingInputError extends Error {
@@ -50,35 +52,71 @@ const REQUIRED_ATTRIBUTES: ComparedAttribute[] = [
 
 const TIER_ORDER: Record<Tier, number> = { T1: 0, T2: 1, T3: 2, T4: 3 };
 
-function readDimension(value: number | null | undefined): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  return value;
+/**
+ * Text for a comparison row.
+ *
+ * A value that a convention gives is marked, so a reader never mistakes it for
+ * a value written on the record.
+ */
+function stringText(value: AttributeValue<string>): string {
+  const text = describeValue(value);
+  return value.state === "known" && value.provenance === "convention"
+    ? `${text} (by convention)`
+    : text;
 }
 
 function compareStrings(
   requested: AttributeValue<string>,
   candidate: AttributeValue<string>,
 ): ComparisonResult {
-  if (requested.state === "not_applicable" || candidate.state === "not_applicable") {
+  if (
+    requested.state === "not_applicable" &&
+    candidate.state === "not_applicable"
+  ) {
     return "not_applicable";
+  }
+  if (requested.state === "not_applicable" || candidate.state === "not_applicable") {
+    // A stated code where the designation system has no such position is a
+    // difference, not a missing value.
+    if (requested.state === "unknown" || candidate.state === "unknown") return "unknown";
+    return "differs";
   }
   if (requested.state === "unknown" || candidate.state === "unknown") return "unknown";
   return requested.value === candidate.value ? "equal" : "differs";
 }
 
 function compareDimensions(
-  requested: number | null | undefined,
-  candidate: number | null | undefined,
+  requested: ResolvedDimension,
+  candidate: ResolvedDimension,
 ): ComparisonResult {
-  const left = readDimension(requested);
-  const right = readDimension(candidate);
-  if (left === null || right === null) return "unknown";
-  return Math.abs(left - right) < 1e-6 ? "equal" : "differs";
+  if (requested.value === null || candidate.value === null) return "unknown";
+  return Math.abs(requested.value - candidate.value) < 1e-6 ? "equal" : "differs";
 }
 
-function dimensionText(value: number | null | undefined): string {
-  const read = readDimension(value);
-  return read === null ? "not stated" : String(read);
+function dimensionText(resolved: ResolvedDimension): string {
+  if (resolved.value === null) return "not stated";
+  const where =
+    resolved.source === "derived from the designation"
+      ? "derived from the designation"
+      : "stated";
+  return `${resolved.value} (${where})`;
+}
+
+/** Resolve the three dimensions for one part. */
+function resolveDimensions(
+  part: PartInput,
+  parsed: ParsedDesignation,
+): ResolvedDimension[] {
+  return DIMENSION_FIELDS.map((entry) =>
+    resolveDimension(entry.field, part[entry.field], parsed),
+  );
+}
+
+/** The first stated dimension that its own designation contradicts. */
+function designationConflict(
+  dimensions: readonly ResolvedDimension[],
+): ResolvedDimension | null {
+  return dimensions.find((entry) => entry.contradictsDesignation) ?? null;
 }
 
 function row(
@@ -92,10 +130,10 @@ function row(
 }
 
 function buildComparisons(
-  request: PartInput,
   requestParsed: ParsedDesignation,
-  candidate: PartInput,
+  requestDimensions: readonly ResolvedDimension[],
   candidateParsed: ParsedDesignation,
+  candidateDimensions: readonly ResolvedDimension[],
 ): AttributeComparison[] {
   const otherRequested =
     requestParsed.otherSuffixes.length === 0
@@ -106,7 +144,7 @@ function buildComparisons(
       ? "none"
       : candidateParsed.otherSuffixes.map((token) => token.code).join(",");
 
-  return [
+  const rows: AttributeComparison[] = [
     row(
       "baseDesignation",
       "Base designation",
@@ -121,22 +159,22 @@ function buildComparisons(
     row(
       "seal",
       "Seal / shield",
-      describeValue(requestParsed.seal),
-      describeValue(candidateParsed.seal),
+      stringText(requestParsed.seal),
+      stringText(candidateParsed.seal),
       compareStrings(requestParsed.seal, candidateParsed.seal),
     ),
     row(
       "clearance",
       "Clearance",
-      describeValue(requestParsed.clearance),
-      describeValue(candidateParsed.clearance),
+      stringText(requestParsed.clearance),
+      stringText(candidateParsed.clearance),
       compareStrings(requestParsed.clearance, candidateParsed.clearance),
     ),
     row(
       "cage",
       "Cage",
-      describeValue(requestParsed.cage),
-      describeValue(candidateParsed.cage),
+      stringText(requestParsed.cage),
+      stringText(candidateParsed.cage),
       compareStrings(requestParsed.cage, candidateParsed.cage),
     ),
     row(
@@ -151,35 +189,31 @@ function buildComparisons(
           : "differs"
         : "unknown",
     ),
-    row(
-      "boreMm",
-      "Bore (mm)",
-      dimensionText(request.boreMm),
-      dimensionText(candidate.boreMm),
-      compareDimensions(request.boreMm, candidate.boreMm),
-    ),
-    row(
-      "outerDiameterMm",
-      "Outer diameter (mm)",
-      dimensionText(request.outerDiameterMm),
-      dimensionText(candidate.outerDiameterMm),
-      compareDimensions(request.outerDiameterMm, candidate.outerDiameterMm),
-    ),
-    row(
-      "widthMm",
-      "Width (mm)",
-      dimensionText(request.widthMm),
-      dimensionText(candidate.widthMm),
-      compareDimensions(request.widthMm, candidate.widthMm),
-    ),
-    row(
-      "manufacturer",
-      "Manufacturer",
-      describeValue(requestParsed.manufacturer),
-      describeValue(candidateParsed.manufacturer),
-      compareStrings(requestParsed.manufacturer, candidateParsed.manufacturer),
-    ),
   ];
+
+  DIMENSION_FIELDS.forEach((entry, index) => {
+    rows.push(
+      row(
+        entry.field,
+        entry.label,
+        dimensionText(requestDimensions[index]),
+        dimensionText(candidateDimensions[index]),
+        compareDimensions(requestDimensions[index], candidateDimensions[index]),
+      ),
+    );
+  });
+
+  rows.push(
+          row(
+        "manufacturer",
+        "Manufacturer",
+        stringText(requestParsed.manufacturer),
+        stringText(candidateParsed.manufacturer),
+        compareStrings(requestParsed.manufacturer, candidateParsed.manufacturer),
+      ),
+  );
+
+  return rows;
 }
 
 function candidateManufacturer(parsed: ParsedDesignation): string | null {
@@ -220,10 +254,17 @@ function requiredRows(comparisons: AttributeComparison[]): AttributeComparison[]
   return comparisons.filter((entry) => REQUIRED_ATTRIBUTES.includes(entry.attribute));
 }
 
+/**
+ * Accept an acknowledgement only when it names a person and a valid time.
+ * A bare `acknowledged: true` is not a record of an engineer's decision.
+ */
 function normalizeAcknowledgement(
   acknowledgement: EngineerAcknowledgement | null | undefined,
 ): EngineerAcknowledgement | null {
   if (!acknowledgement || acknowledgement.acknowledged !== true) return null;
+  const by = acknowledgement.acknowledgedBy?.trim();
+  const at = acknowledgement.acknowledgedAt?.trim();
+  if (!by || !at || Number.isNaN(Date.parse(at))) return null;
   return acknowledgement;
 }
 
@@ -280,6 +321,15 @@ export function matchRequest(
     );
   }
 
+  const requestDimensions = resolveDimensions(request, requestParsed);
+  const requestConflict = designationConflict(requestDimensions);
+  if (requestConflict) {
+    throw new MatchingInputError(
+      `The request states a dimension that its own designation contradicts. ${requestConflict.note}.`,
+      requestParsed.issues,
+    );
+  }
+
   const warnings: string[] = [];
   const references = collectReferences(options.crossReferences ?? [], warnings);
   const acknowledgement = normalizeAcknowledgement(options.engineerAcknowledgement);
@@ -294,7 +344,13 @@ export function matchRequest(
       manufacturer: input.manufacturer,
     });
     const candidate = createCandidate(input, parsed);
-    const comparisons = buildComparisons(request, requestParsed, input, parsed);
+    const candidateDimensions = resolveDimensions(input, parsed);
+    const comparisons = buildComparisons(
+      requestParsed,
+      requestDimensions,
+      parsed,
+      candidateDimensions,
+    );
     const required = requiredRows(comparisons);
 
     candidate.comparisons = comparisons;
@@ -344,6 +400,15 @@ export function matchRequest(
           message: `A cross-reference exists, but the suffix "${parsed.unknownSuffixes[0].code}" is not understood.`,
         };
         unverified.push(candidate);
+        continue;
+      }
+      const candidateConflict = designationConflict(candidateDimensions);
+      if (candidateConflict) {
+        candidate.reason = {
+          code: "DIMENSION_CONTRADICTION",
+          message: `The cross-reference claims equivalence, but this record contradicts its own designation. ${candidateConflict.note}.`,
+        };
+        rejected.push(candidate);
         continue;
       }
       if (hasDimensionDifference(comparisons)) {
@@ -403,6 +468,16 @@ export function matchRequest(
       continue;
     }
 
+    const candidateConflict = designationConflict(candidateDimensions);
+    if (candidateConflict) {
+      candidate.reason = {
+        code: "DIMENSION_CONTRADICTION",
+        message: `Both records state the same designation, but this record contradicts its own designation. ${candidateConflict.note}.`,
+      };
+      rejected.push(candidate);
+      continue;
+    }
+
     if (hasDimensionDifference(comparisons)) {
       candidate.reason = {
         code: "DIMENSION_CONTRADICTION",
@@ -414,12 +489,20 @@ export function matchRequest(
     }
 
     if (requiredDifferences.length === 0) {
+      const conventionRows = required.filter(
+        (entry) =>
+          /\(by convention\)/.test(entry.requested) ||
+          /\(by convention\)/.test(entry.candidate),
+      );
+
       candidate.tier = "T1";
       candidate.visibleInNormalResults = true;
       candidate.reason = {
         code: "EXACT_MATCH",
         message:
-          "Same canonical designation and every required attribute is stated and equal.",
+          conventionRows.length === 0
+            ? "Same canonical designation and every required attribute is stated and equal."
+            : `Same canonical designation and every required attribute agrees. ${conventionRows.length} of them rely on a written convention, not on a value written in the text: ${conventionRows.map((entry) => entry.label).join(", ")}.`,
       };
       matches.push(candidate);
       continue;

@@ -194,8 +194,10 @@ describe("tier classification", () => {
     assert.match(result.warnings[0], /missing sourceUrl/);
   });
 
+  // Test 18 used a missing bore. The bore is now derived from the designation,
+  // so the fixture uses the width, which no designation rule can give.
   it("18. never ranks or shows a T4 candidate", () => {
-    const result = matchRequest(request(), [partWithout("6205-2RS", "boreMm")]);
+    const result = matchRequest(request(), [partWithout("6205-2RS", "widthMm")]);
 
     assert.equal(result.unverified.length, 1);
     assert.equal(result.unverified[0].rank, null);

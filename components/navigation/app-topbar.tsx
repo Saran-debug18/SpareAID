@@ -1,0 +1,394 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import {
+  Bell,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Menu,
+  Search,
+  X,
+} from "lucide-react";
+import { navItems, routeLabels } from "@/lib/app-nav";
+import { demoActivity, demoRequests } from "@/lib/spareaid-data";
+
+type Crumb = { label: string; href: string };
+
+function useCrumbs(): Crumb[] {
+  const pathname = usePathname();
+
+  return useMemo(() => {
+    const segments = pathname.split("/").filter(Boolean);
+    const crumbs: Crumb[] = [];
+    let href = "";
+
+    for (const segment of segments) {
+      href += `/${segment}`;
+      const label =
+        routeLabels[segment] ??
+        (segment.length <= 12 ? segment.toUpperCase() : segment);
+      crumbs.push({ label, href });
+    }
+
+    if (crumbs.length === 0) return [{ label: "Overview", href: "/dashboard" }];
+    return crumbs;
+  }, [pathname]);
+}
+
+export function AppTopbar({ onOpenMenu }: { onOpenMenu: () => void }) {
+  const crumbs = useCrumbs();
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [menu, setMenu] = useState<"notifications" | "profile" | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen((open) => !open);
+      }
+      if (event.key === "Escape") {
+        setSearchOpen(false);
+        setMenu(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (searchOpen) {
+      const id = window.setTimeout(() => inputRef.current?.focus(), 30);
+      return () => window.clearTimeout(id);
+    }
+    setQuery("");
+  }, [searchOpen]);
+
+  const results = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    const navMatches = navItems.filter(
+      (item) =>
+        !term ||
+        item.label.toLowerCase().includes(term) ||
+        item.description.toLowerCase().includes(term),
+    );
+    const requestMatches = demoRequests.filter(
+      (request) =>
+        !term ||
+        request.id.toLowerCase().includes(term) ||
+        request.designation.toLowerCase().includes(term),
+    );
+
+    return { navMatches, requestMatches: requestMatches.slice(0, 4) };
+  }, [query]);
+
+  const current = crumbs[crumbs.length - 1];
+
+  return (
+    <header className="sticky top-0 z-30 border-b border-charcoal/15 bg-ivory">
+      <div className="mx-auto flex h-14 w-full max-w-[1500px] items-center gap-3 px-4 sm:px-6 lg:px-8">
+        <button
+          type="button"
+          onClick={onOpenMenu}
+          aria-label="Open navigation"
+          className="-ml-1 flex h-9 w-9 shrink-0 items-center justify-center border border-charcoal/20 text-charcoal transition-colors hover:border-charcoal hover:bg-charcoal hover:text-ivory lg:hidden"
+        >
+          <Menu aria-hidden="true" className="h-4 w-4" strokeWidth={1.75} />
+        </button>
+
+        <nav aria-label="Breadcrumb" className="hidden min-w-0 md:block">
+          <ol className="flex items-center gap-2">
+            {crumbs.map((crumb, index) => {
+              const last = index === crumbs.length - 1;
+              return (
+                <li key={crumb.href} className="flex min-w-0 items-center gap-2">
+                  {index > 0 ? (
+                    <ChevronRight
+                      aria-hidden="true"
+                      className="h-3 w-3 shrink-0 text-charcoal/30"
+                    />
+                  ) : null}
+                  {last ? (
+                    <span
+                      aria-current="page"
+                      className="truncate font-mono text-[10px] uppercase tracking-label text-charcoal"
+                    >
+                      {crumb.label}
+                    </span>
+                  ) : (
+                    <Link
+                      href={crumb.href}
+                      className="truncate font-mono text-[10px] uppercase tracking-label text-charcoal/50 transition-colors hover:text-charcoal"
+                    >
+                      {crumb.label}
+                    </Link>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </nav>
+
+        <p className="truncate font-mono text-[10px] uppercase tracking-label text-charcoal md:hidden">
+          {current?.label}
+        </p>
+
+        <div className="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSearchOpen(true)}
+            aria-haspopup="dialog"
+            aria-expanded={searchOpen}
+            className="flex h-9 items-center gap-2 border border-charcoal/20 px-2.5 text-charcoal/60 transition-colors hover:border-charcoal hover:text-charcoal"
+          >
+            <Search aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span className="hidden font-mono text-[9px] uppercase tracking-label sm:inline">
+              Search
+            </span>
+            <kbd className="hidden border border-charcoal/20 px-1 py-0.5 font-mono text-[8px] tracking-label text-charcoal/45 sm:inline">
+              Ctrl K
+            </kbd>
+          </button>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() =>
+                setMenu((open) => (open === "notifications" ? null : "notifications"))
+              }
+              aria-label="Notifications, 2 unread"
+              aria-expanded={menu === "notifications"}
+              aria-haspopup="true"
+              className="relative flex h-9 w-9 items-center justify-center border border-charcoal/20 text-charcoal/70 transition-colors hover:border-charcoal hover:text-charcoal"
+            >
+              <Bell aria-hidden="true" className="h-4 w-4" strokeWidth={1.75} />
+              <span
+                aria-hidden="true"
+                className="absolute -right-[3px] -top-[3px] flex h-3.5 w-3.5 items-center justify-center bg-safety font-mono text-[8px] leading-none text-charcoal"
+              >
+                2
+              </span>
+            </button>
+
+            {menu === "notifications" ? (
+              <>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label="Close notifications"
+                  className="fixed inset-0 z-10 cursor-default"
+                  onClick={() => setMenu(null)}
+                />
+                <div className="absolute right-0 z-20 mt-2 w-[min(88vw,320px)] border border-charcoal/20 bg-white">
+                  <p className="border-b border-charcoal/15 px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-charcoal/50">
+                    Notifications / demo
+                  </p>
+                  <ul className="divide-y divide-charcoal/10">
+                    {demoActivity.slice(0, 3).map((event) => (
+                      <li key={event.id} className="px-4 py-3">
+                        <p className="text-[12px] leading-snug text-charcoal">
+                          {event.title}
+                        </p>
+                        <p className="mt-1 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                          {event.requestId} · {event.at}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                  <Link
+                    href="/activity"
+                    onClick={() => setMenu(null)}
+                    className="flex items-center justify-between border-t border-charcoal/15 px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-charcoal/60 hover:text-charcoal"
+                  >
+                    Open activity log
+                    <ChevronRight aria-hidden="true" className="h-3 w-3" />
+                  </Link>
+                </div>
+              </>
+            ) : null}
+          </div>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setMenu((open) => (open === "profile" ? null : "profile"))}
+              aria-expanded={menu === "profile"}
+              aria-haspopup="true"
+              className="flex h-9 items-center gap-2 border border-charcoal/20 pl-1 pr-2 text-left transition-colors hover:border-charcoal"
+            >
+              <span aria-hidden="true" className="flex h-7 w-7 items-center justify-center bg-charcoal font-mono text-[9px] tracking-label text-ivory">
+                DE
+              </span>
+              <span className="hidden font-mono text-[9px] uppercase tracking-label text-charcoal lg:inline">
+                Demo Engineer
+              </span>
+              <ChevronDown
+                aria-hidden="true"
+                className="h-3 w-3 text-charcoal/50"
+                strokeWidth={1.75}
+              />
+            </button>
+
+            {menu === "profile" ? (
+              <>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label="Close profile menu"
+                  className="fixed inset-0 z-10 cursor-default"
+                  onClick={() => setMenu(null)}
+                />
+                <div className="absolute right-0 z-20 mt-2 w-[min(88vw,260px)] border border-charcoal/20 bg-white">
+                  <div className="border-b border-charcoal/15 px-4 py-3">
+                    <p className="text-[13px] text-charcoal">Demo Engineer</p>
+                    <p className="mt-0.5 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                      Maintenance Engineer
+                    </p>
+                    <p className="mt-2 inline-flex items-center gap-1.5 border border-safety-ink/40 bg-safety/10 px-1.5 py-0.5 font-mono text-[8px] uppercase tracking-label text-safety-ink">
+                      <Check aria-hidden="true" className="h-2.5 w-2.5" />
+                      Demo session
+                    </p>
+                  </div>
+                  <ul className="py-1">
+                    {[
+                      { href: "/settings", label: "Profile and settings" },
+                      { href: "/activity", label: "Activity log" },
+                      { href: "/", label: "Marketing site" },
+                    ].map((item) => (
+                      <li key={item.href}>
+                        <Link
+                          href={item.href}
+                          onClick={() => setMenu(null)}
+                          className="block px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-charcoal/70 transition-colors hover:bg-ivory hover:text-charcoal"
+                        >
+                          {item.label}
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {searchOpen ? (
+        <div className="fixed inset-0 z-50 flex items-start justify-center bg-charcoal/70 px-4 pt-[10vh]">
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="Close search"
+            className="absolute inset-0 cursor-default"
+            onClick={() => setSearchOpen(false)}
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Search or navigate"
+            className="relative w-full max-w-xl border border-charcoal/25 bg-ivory"
+          >
+            <div className="flex items-center gap-3 border-b border-charcoal/20 px-4 py-3">
+              <Search aria-hidden="true" className="h-4 w-4 text-charcoal/50" />
+              <input
+                ref={inputRef}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search requests, parts or screens"
+                aria-label="Search requests, parts or screens"
+                className="w-full bg-transparent font-mono text-[12px] uppercase tracking-label text-charcoal placeholder:text-charcoal/35 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setSearchOpen(false)}
+                aria-label="Close search"
+                className="flex h-7 w-7 items-center justify-center border border-charcoal/20 text-charcoal/60 hover:text-charcoal"
+              >
+                <X aria-hidden="true" className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="max-h-[56vh] overflow-y-auto">
+              {results.navMatches.length > 0 ? (
+                <div className="border-b border-charcoal/15 py-2">
+                  <p className="px-4 py-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+                    Screens
+                  </p>
+                  <ul>
+                    {results.navMatches.map((item) => {
+                      const Icon = item.icon;
+                      return (
+                        <li key={item.href}>
+                          <Link
+                            href={item.href}
+                            onClick={() => setSearchOpen(false)}
+                            className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-white"
+                          >
+                            <Icon
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 text-charcoal/50"
+                              strokeWidth={1.75}
+                            />
+                            <span className="font-mono text-[10px] uppercase tracking-label text-charcoal">
+                              {item.label}
+                            </span>
+                            <span className="ml-auto hidden text-[11px] text-charcoal/45 sm:block">
+                              {item.description}
+                            </span>
+                          </Link>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ) : null}
+
+              {results.requestMatches.length > 0 ? (
+                <div className="py-2">
+                  <p className="px-4 py-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+                    Requests / illustrative data
+                  </p>
+                  <ul>
+                    {results.requestMatches.map((request) => (
+                      <li key={request.id}>
+                        <Link
+                          href={`/requests/${request.id}/matches`}
+                          onClick={() => setSearchOpen(false)}
+                          className="flex items-baseline gap-3 px-4 py-2.5 transition-colors hover:bg-white"
+                        >
+                          <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                            {request.id}
+                          </span>
+                          <span className="text-[13px] text-charcoal">
+                            {request.designation}
+                          </span>
+                          <span className="ml-auto font-mono text-[9px] uppercase tracking-label text-charcoal/40">
+                            {request.quantity} pcs
+                          </span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {results.navMatches.length === 0 && results.requestMatches.length === 0 ? (
+                <p className="px-4 py-8 text-center font-mono text-[10px] uppercase tracking-label text-charcoal/45">
+                  No screen or request matches that term
+                </p>
+              ) : null}
+            </div>
+
+            <p className="border-t border-charcoal/15 px-4 py-2 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
+              Esc to close · Search runs on demo data only
+            </p>
+          </div>
+        </div>
+      ) : null}
+    </header>
+  );
+}

@@ -29,8 +29,12 @@ export function part(designation: string, overrides: Partial<PartInput> = {}): P
 }
 
 /** A part with one dimension left unstated. */
-export function partWithout(designation: string, field: keyof PartInput): PartInput {
-  return part(designation, { [field]: null } as Partial<PartInput>);
+export function partWithout(
+  designation: string,
+  field: keyof PartInput,
+  overrides: Partial<PartInput> = {},
+): PartInput {
+  return part(designation, { [field]: null, ...overrides } as Partial<PartInput>);
 }
 
 /** Synthetic cross-reference fixture. Not a real source. */
