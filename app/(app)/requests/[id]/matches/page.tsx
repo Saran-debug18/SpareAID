@@ -182,6 +182,36 @@ export default async function MatchesPage({ params }: PageProps) {
         contacted by this page.
       </DemoNote>
 
+      <Panel title="Request details as stored" meta="Dimensions are shown exactly as recorded" className="mb-4" bodyClassName="p-0">
+        <dl className="grid grid-cols-2 gap-px bg-charcoal/10 sm:grid-cols-5">
+          {[
+            { label: "Bore", value: data.request.dimensions.boreMm },
+            { label: "Outer diameter", value: data.request.dimensions.outerDiameterMm },
+            { label: "Width", value: data.request.dimensions.widthMm },
+          ].map((dim) => (
+            <div key={dim.label} className="bg-white px-4 py-3">
+              <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">{dim.label} (mm)</dt>
+              <dd className="mt-1 font-mono text-[13px] tabular-nums text-charcoal">
+                {dim.value === null ? <span className="text-safety-ink">Not stated</span> : `${dim.value} mm`}
+              </dd>
+            </div>
+          ))}
+          <div className="bg-white px-4 py-3">
+            <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">Manufacturer</dt>
+            <dd className="mt-1 text-[13px] text-charcoal">{data.request.manufacturer ?? "Any"}</dd>
+          </div>
+          <div className="bg-white px-4 py-3">
+            <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">Machine / line</dt>
+            <dd className="mt-1 text-[13px] text-charcoal">{data.request.machineLine ?? "—"}</dd>
+          </div>
+        </dl>
+        {data.request.dimensions.boreMm === null || data.request.dimensions.outerDiameterMm === null || data.request.dimensions.widthMm === null ? (
+          <p className="border-t border-charcoal/10 bg-safety/[0.05] px-4 py-2.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-safety-ink">
+            A dimension is not stated on this request. Candidates that need it cannot reach T1 and may be T4.
+          </p>
+        ) : null}
+      </Panel>
+
       <dl className="grid grid-cols-2 gap-px border border-charcoal/15 bg-charcoal/15 sm:grid-cols-4">
         {tierOrder.map((tier) => (
           <div key={tier} className="bg-white px-4 py-3.5">

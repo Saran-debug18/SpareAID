@@ -24,9 +24,10 @@ mapping, the response shape, the T3 gate and the tests.
 - No AI text extraction.
 - No matching engine changes. The matching engine stays independent of Prisma.
 - No reservation lifecycle jobs (expiry, release, completion).
-- No holder registration endpoint.
 - No manufacturer cross-reference evidence. Do not add fictional equivalence
   records to the database.
+- No real user authentication. Holder registration is guarded by an optional
+  shared admin token; see the security warning.
 
 ## Requirements
 
@@ -192,7 +193,9 @@ Other useful commands:
 npm run dev
 ```
 
-The console pages are still demo-only. They do not call the API yet.
+The inventory, requests and matches pages read the database through the API.
+The dashboard, verification, reservations, activity and settings pages are
+still demo-only.
 
 ## Migration status
 
@@ -281,8 +284,12 @@ All routes use the Node.js runtime and are dynamic. All return JSON.
 | Method | Path | Body / query | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/health` | none | Runs `SELECT 1`. 200 when the database answers, 503 when it does not. |
-| GET | `/api/inventory` | `holderId`, `holderCode`, `designation`, `needsCheck=true`, `staleAfterDays`, `page`, `pageSize` | Paginated list with holder summary and `availableQuantity`. |
-| POST | `/api/inventory` | `holderId` or `holderCode`, `designation`, `manufacturer`, optional part number, description, condition, bin, quantities, `lastVerifiedAt`, `lastVerifiedBy`, optional `boreMm`, `outerDiameterMm`, `widthMm` | Creates the record and an audit log row in one transaction. |
+| GET | `/api/inventory` | `holderId`, `holderCode`, `designation`, `search`, `condition`, `needsCheck=true`, `staleAfterDays`, `page`, `pageSize` | Paginated list with holder summary, `availableQuantity` and `freshness`. |
+| POST | `/api/inventory` | `holderId` or `holderCode`, `designation`, `manufacturer`, optional part number, description, condition, bin, quantities, `lastVerifiedAt`, `lastVerifiedBy`, optional `boreMm`, `outerDiameterMm`, `widthMm` | Creates the record and an audit log row in one transaction. 404 for a missing holder, 409 for an inactive holder. |
+| GET | `/api/inventory/[id]` | none | One record with holder summary, `availableQuantity` and `freshness`. |
+| PATCH | `/api/inventory/[id]` | Any subset of the create fields except the holder. At least one field is required. | Edits quantity, condition, dimensions and other fields. Reserved cannot exceed confirmed in the merged record. An inactive holder cannot be edited. Writes `inventory.updated` and, for a physical check, `inventory.verified` audit rows. |
+| GET | `/api/holders` | none | Public holder list for pickers. Never returns contact details, coordinates or notes. |
+| POST | `/api/holders` | `code` (AA-0000), `name`, optional contact fields, area, city, country, coordinates, notes. Header `x-admin-token` | Administrative registration. Closed (503) until `ADMIN_TOKEN` is set in the server environment; 401 for a wrong token. Writes a `holder.registered` audit row. |
 | GET | `/api/requests` | `status`, `urgency`, `designation`, `requesterEmail`, `page`, `pageSize` | Paginated list with requester and counts. |
 | POST | `/api/requests` | `designation`, `quantity`, `urgency`, `requesterEmail`, optional manufacturer, line, notes, `neededBy`, `requesterName`, optional `boreMm`, `outerDiameterMm`, `widthMm` | Creates the request and an audit log row. Status starts at `SOURCING`. Does not run matching. |
 | GET | `/api/requests/[id]/matches` | `staleAfterDays` (1–3650, default 90) | Runs MA-1.2 on eligible stock. Returns T1/T2, T3 pending acknowledgement, T4 and rejected groups. Never reserves stock. |
@@ -292,8 +299,8 @@ All routes use the Node.js runtime and are dynamic. All return JSON.
 
 Zod schemas live in `src/lib/validation/`:
 
-- `holderRegistrationSchema` (holder registration, no route yet)
-- `inventoryCreateSchema`, `inventoryQuerySchema`
+- `holderRegistrationSchema`
+- `inventoryCreateSchema`, `inventoryUpdateSchema`, `inventoryQuerySchema`
 - `spareRequestCreateSchema`, `requestQuerySchema`
 
 All bodies are validated on the server. Unknown body keys are rejected. All
@@ -316,7 +323,13 @@ query parameters are validated too.
 
 **Do not expose these endpoints until authentication and authorization exist.**
 
-- No session, token or identity check exists. Every route is public.
+- No session, token or identity check exists on the inventory, request and
+  matching routes. Every route except holder registration is public.
+- Holder registration (`POST /api/holders`) is an administrative write. It
+  requires the `ADMIN_TOKEN` server environment variable (16 or more
+  characters) and the same value in the `x-admin-token` header, compared in
+  constant time. Without the variable the route returns 503. This is a shared
+  secret, not a user identity, and it is not a replacement for authentication.
 - `POST /api/requests` resolves the requester from the `requesterEmail` field in
   the body. Any caller can claim any email. This is a placeholder for the
   authenticated session, not authentication.
@@ -332,15 +345,19 @@ exists yet.
 
 ## Frontend status
 
+These parts read the database through the API and have no demo fallback:
+
+- `/inventory` — live list, search, holder and condition filters, needs-check
+  filter, create and edit forms, holder registration panel.
+- `/requests` — live register with stored dimensions.
+- `/requests/new` — real request creation with optional dimensions.
+- `/requests/[id]/matches` — live MA-1.2 results with stored dimensions.
+  It has no demo fallback.
+
 These parts still use fixed demo data and do not read the database:
 
-- Dashboard metrics, request table, verification feed, inventory snapshot and
-  sourcing chart (`lib/spareaid-data.ts`).
-- Request form. It does not submit to `/api/requests`; it opens a fixed demo
-  match set.
+- Dashboard metrics, verification feed, inventory snapshot and sourcing chart
+  (`lib/spareaid-data.ts`).
 - Verification console and transcripts.
-- Inventory browser and import placeholders.
+- Inventory import placeholders (Excel, paste). Manual entry is now real.
 - Reservations, activity log and settings.
-
-`/requests/[id]/matches` now reads the API and the database. It has no demo
-fallback. Connecting the remaining pages is a later milestone.

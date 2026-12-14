@@ -11,6 +11,8 @@ import { NextResponse } from "next/server";
 export type ApiErrorCode =
   | "INVALID_JSON"
   | "VALIDATION_ERROR"
+  | "UNAUTHORIZED"
+  | "FORBIDDEN"
   | "NOT_FOUND"
   | "CONFLICT"
   | "SERVICE_UNAVAILABLE"

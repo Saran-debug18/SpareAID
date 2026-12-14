@@ -1,49 +1,156 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Search, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { Pencil, Plus, Search, TriangleAlert } from "lucide-react";
+import { btn } from "@/components/app/button-styles";
 import { EmptyState } from "@/components/app/empty-state";
 import { Panel } from "@/components/app/panel";
 import { StatusPill } from "@/components/app/status-pill";
-import { demoInventory, type InventoryRecord } from "@/lib/spareaid-data";
+import { InventoryRecordForm } from "@/components/inventory/inventory-record-form";
+import {
+  conditionLabel,
+  dimensionLabel,
+  formatDate,
+  type HolderSummary,
+  type InventoryRecord,
+  type PartCondition,
+} from "@/components/inventory/types";
 
-function available(record: InventoryRecord) {
-  return Math.max(record.quantity - record.reserved, 0);
+const selectClass =
+  "border border-charcoal/20 bg-white px-2.5 py-2 font-mono text-[9px] uppercase tracking-label text-charcoal/70 focus:border-charcoal focus:outline-none";
+
+function FreshnessCell({ record }: { record: InventoryRecord }) {
+  const { freshness } = record;
+  if (freshness.stale) {
+    return (
+      <div>
+        <StatusPill tone="solid">Needs check</StatusPill>
+        <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/45">
+          {freshness.lastVerifiedAt
+            ? `Checked ${formatDate(freshness.lastVerifiedAt)} · ${freshness.ageDays}d ago · stale`
+            : "Never physically checked"}
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <StatusPill tone="positive">Physically checked</StatusPill>
+      <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/45">
+        {formatDate(freshness.lastVerifiedAt)} · {freshness.ageDays}d ago
+      </p>
+    </div>
+  );
 }
 
-export function InventoryBrowser() {
+export function InventoryBrowser({
+  initialItems,
+  initialTotal,
+  holders,
+  loadError,
+}: {
+  initialItems: InventoryRecord[];
+  initialTotal: number;
+  holders: HolderSummary[];
+  loadError: string | null;
+}) {
+  const router = useRouter();
+  const [items, setItems] = useState(initialItems);
+  const [total, setTotal] = useState(initialTotal);
+  const [holderList, setHolderList] = useState(holders);
   const [query, setQuery] = useState("");
-  const [maker, setMaker] = useState("all");
+  const [holderId, setHolderId] = useState("all");
+  const [condition, setCondition] = useState("all");
   const [needsCheck, setNeedsCheck] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(loadError);
+  const [editing, setEditing] = useState<InventoryRecord | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [savedNote, setSavedNote] = useState<string | null>(null);
 
-  const makers = useMemo(
-    () => Array.from(new Set(demoInventory.map((record) => record.manufacturer))).sort(),
-    [],
-  );
+  const filtersActive = query.trim() !== "" || holderId !== "all" || condition !== "all" || needsCheck;
 
-  const rows = useMemo(() => {
-    const term = query.trim().toLowerCase();
-    return demoInventory.filter((record) => {
-      if (needsCheck && !record.stale) return false;
-      if (maker !== "all" && record.manufacturer !== maker) return false;
-      if (!term) return true;
-      return [record.designation, record.manufacturer, record.bin, record.id]
-        .join(" ")
-        .toLowerCase()
-        .includes(term);
-    });
-  }, [query, maker, needsCheck]);
+  const staleCount = useMemo(() => items.filter((r) => r.freshness.stale).length, [items]);
 
-  const staleCount = demoInventory.filter((record) => record.stale).length;
+  const load = useCallback(async () => {
+    const params = new URLSearchParams({ pageSize: "100" });
+    if (query.trim()) params.set("search", query.trim());
+    if (holderId !== "all") params.set("holderId", holderId);
+    if (condition !== "all") params.set("condition", condition);
+    if (needsCheck) params.set("needsCheck", "true");
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/inventory?${params.toString()}`, { cache: "no-store" });
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body || body.data === null) {
+        setFetchError(body?.error?.message ?? "The inventory list could not be loaded.");
+        return;
+      }
+      setItems(body.data as InventoryRecord[]);
+      setTotal(Number(body.meta?.total ?? body.data.length));
+      setFetchError(null);
+    } catch {
+      setFetchError("The inventory API could not be reached. No data was changed.");
+    } finally {
+      setLoading(false);
+    }
+  }, [query, holderId, condition, needsCheck]);
 
-  return (
+  useEffect(() => {
+    const timer = setTimeout(() => void load(), 250);
+    return () => clearTimeout(timer);
+  }, [load]);
+
+  async function refreshHolders() {
+    try {
+      const res = await fetch("/api/holders", { cache: "no-store" });
+      const body = await res.json().catch(() => null);
+      if (res.ok && body?.data) setHolderList(body.data as HolderSummary[]);
+    } catch {
+      /* the next page load will retry */
+    }
+  }
+
+  function handleSaved() {
+    setCreating(false);
+    setEditing(null);
+    setSavedNote("Saved to the database. The list below was reloaded from Supabase.");
+    void load();
+    void refreshHolders();
+    router.refresh();
+  }
+
+  function clearFilters() {
+    setQuery("");
+    setHolderId("all");
+    setCondition("all");
+    setNeedsCheck(false);
+  }
+
+  const formOpen = creating || editing !== null;
+
+  const panel = (
     <Panel
       title="Inventory records"
-      meta="Your inventory only · demo values"
+      meta="Live database · holder-reported vs physically checked"
       bodyClassName="p-0"
       action={
-        <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-          {rows.length} of {demoInventory.length} shown
+        <span className="flex items-center gap-3">
+          <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+            {loading ? "Loading…" : `${items.length} shown · ${total} in database`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setCreating((v) => !v);
+              setEditing(null);
+            }}
+            className={`${btn.solid} px-3 py-1.5`}
+          >
+            <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+            Add record
+          </button>
         </span>
       }
     >
@@ -55,30 +162,42 @@ export function InventoryBrowser() {
           />
           <input
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search designation, maker or bin"
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search designation, maker, part number or holder code"
             aria-label="Search inventory"
             className="w-full border border-charcoal/20 bg-white py-2 pl-8 pr-2.5 text-[12px] text-charcoal placeholder:text-charcoal/35 focus:border-charcoal focus:outline-none"
           />
         </div>
-
         <select
-          value={maker}
-          onChange={(event) => setMaker(event.target.value)}
-          aria-label="Filter by manufacturer"
-          className="border border-charcoal/20 bg-white px-2.5 py-2 font-mono text-[9px] uppercase tracking-label text-charcoal/70 focus:border-charcoal focus:outline-none"
+          value={holderId}
+          onChange={(e) => setHolderId(e.target.value)}
+          aria-label="Filter by holder"
+          className={selectClass}
         >
-          <option value="all">All makers</option>
-          {makers.map((item) => (
-            <option key={item} value={item}>
-              {item}
+          <option value="all">All holders</option>
+          {holderList.map((h) => (
+            <option key={h.id} value={h.id}>
+              {h.code} · {h.name}
+              {h.active ? "" : " (inactive)"}
             </option>
           ))}
         </select>
-
+        <select
+          value={condition}
+          onChange={(e) => setCondition(e.target.value)}
+          aria-label="Filter by condition"
+          className={selectClass}
+        >
+          <option value="all">All conditions</option>
+          {(Object.keys(conditionLabel) as PartCondition[]).map((c) => (
+            <option key={c} value={c}>
+              {conditionLabel[c]}
+            </option>
+          ))}
+        </select>
         <button
           type="button"
-          onClick={() => setNeedsCheck((value) => !value)}
+          onClick={() => setNeedsCheck((v) => !v)}
           aria-pressed={needsCheck}
           className={`inline-flex items-center gap-2 border px-2.5 py-2 font-mono text-[9px] uppercase tracking-label transition-colors ${
             needsCheck
@@ -94,98 +213,86 @@ export function InventoryBrowser() {
         </button>
       </div>
 
-      {rows.length === 0 ? (
+      {savedNote ? (
+        <p role="status" className="border-b border-charcoal/10 bg-ivory/60 px-4 py-2 font-mono text-[9px] uppercase tracking-label text-charcoal/60">
+          {savedNote}
+        </p>
+      ) : null}
+      {fetchError ? (
+        <p role="alert" className="border-b border-safety-ink/30 bg-safety/[0.06] px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">
+          {fetchError}
+        </p>
+      ) : null}
+
+      {items.length === 0 && !loading ? (
         <div className="p-4 sm:p-5">
           <EmptyState
-            title="No matching record"
-            copy="Change the search term, clear the maker filter or turn off the check filter."
+            title={total === 0 && !filtersActive ? "No inventory yet" : "No matching record"}
+            copy={
+              total === 0 && !filtersActive
+                ? "Add the first stock record. It is stored in PostgreSQL and can be used by the matching API at once."
+                : "Change the search term, holder or condition filter, or turn off the check filter."
+            }
             action={
-              <button
-                type="button"
-                onClick={() => {
-                  setQuery("");
-                  setMaker("all");
-                  setNeedsCheck(false);
-                }}
-                className="font-mono text-[9px] uppercase tracking-label text-safety-ink underline underline-offset-4"
-              >
-                Clear filters
-              </button>
+              filtersActive ? (
+                <button type="button" onClick={clearFilters} className="font-mono text-[9px] uppercase tracking-label text-safety-ink underline underline-offset-4">
+                  Clear filters
+                </button>
+              ) : (
+                <button type="button" onClick={() => setCreating(true)} className={`${btn.solid} px-3 py-1.5`}>
+                  <Plus aria-hidden="true" className="h-3.5 w-3.5" /> Add record
+                </button>
+              )
             }
           />
         </div>
       ) : (
         <>
           <div className="hidden overflow-x-auto xl:block">
-            <table className="w-full min-w-[820px] border-collapse text-left">
-              <caption className="sr-only">
-                Demo inventory with recorded, reserved and available quantities.
-              </caption>
+            <table className="w-full min-w-[900px] border-collapse text-left">
+              <caption className="sr-only">Live inventory with holder, dimensions, quantities and freshness.</caption>
               <thead>
                 <tr className="border-b border-charcoal/20 bg-ivory/70">
-                  {[
-                    "Part designation",
-                    "Recorded",
-                    "Reserved",
-                    "Available",
-                    "Last update",
-                    "Bin",
-                    "Status",
-                  ].map((heading, index) => (
-                    <th
-                      key={heading}
-                      scope="col"
-                      className={`whitespace-nowrap px-4 py-2.5 font-mono text-[9px] font-normal uppercase tracking-label text-charcoal/50 ${
-                        index === 0 ? "pl-5" : ""
-                      } ${index === 6 ? "pr-5 text-right" : ""}`}
-                    >
-                      {heading}
+                  {["Holder / designation", "Dimensions", "Recorded", "Confirmed", "Reserved", "Available", "Freshness", "Edit"].map((h, i) => (
+                    <th key={h} scope="col" className={`whitespace-nowrap px-4 py-2.5 font-mono text-[9px] font-normal uppercase tracking-label text-charcoal/50 ${i === 0 ? "pl-5" : ""} ${i === 6 ? "" : ""} ${i === 7 ? "pr-5 text-right" : ""}`}>
+                      {h}
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-charcoal/10">
-                {rows.map((record) => (
-                  <tr
-                    key={record.id}
-                    className={`transition-colors hover:bg-ivory/60 ${
-                      record.stale ? "bg-safety/[0.04]" : ""
-                    }`}
-                  >
+                {items.map((record) => (
+                  <tr key={record.id} className={`transition-colors hover:bg-ivory/60 ${record.freshness.stale ? "bg-safety/[0.04]" : ""}`}>
                     <td className="px-4 py-3 pl-5 align-top">
-                      <p className="font-mono text-[11px] uppercase tracking-label text-charcoal">
-                        {record.designation}
-                      </p>
+                      <p className="font-mono text-[11px] uppercase tracking-label text-charcoal">{record.designation}</p>
                       <p className="mt-1 text-[10px] text-charcoal/45">
-                        {record.manufacturer} · {record.condition} · {record.id}
+                        {record.holder.code} · {record.holder.name} · {record.manufacturer} · {conditionLabel[record.condition]}
                       </p>
+                      {record.manufacturerPartNumber ? (
+                        <p className="mt-0.5 font-mono text-[9px] uppercase tracking-label text-charcoal/35">MPN {record.manufacturerPartNumber}</p>
+                      ) : null}
+                      {!record.holder.active ? (
+                        <p className="mt-0.5 font-mono text-[8px] uppercase tracking-label text-safety-ink">Holder inactive</p>
+                      ) : null}
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums">
-                      {record.quantity}
+                    <td className="whitespace-nowrap px-4 py-3 align-top font-mono text-[10px] tabular-nums text-charcoal/70">
+                      {dimensionLabel(record)}
+                      {record.binLocation ? <span className="block text-charcoal/35">Bin {record.binLocation}</span> : null}
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums text-charcoal/50">
-                      {record.reserved}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] font-medium tabular-nums">
-                      {available(record)}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 align-top font-mono text-[9px] uppercase tracking-label text-charcoal/50">
-                      {record.updatedAt}
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 align-top font-mono text-[9px] uppercase tracking-label text-charcoal/50">
-                      {record.bin}
-                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums">{record.recordedQuantity}</td>
+                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums">{record.confirmedQuantity}</td>
+                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums text-charcoal/50">{record.reservedQuantity}</td>
+                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] font-medium tabular-nums">{record.availableQuantity}</td>
+                    <td className="whitespace-nowrap px-4 py-3 align-top"><FreshnessCell record={record} /></td>
                     <td className="px-4 py-3 pr-5 align-top text-right">
-                      {record.stale ? (
-                        <div>
-                          <StatusPill tone="solid">Needs check</StatusPill>
-                          <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/45">
-                            {record.checkReason}
-                          </p>
-                        </div>
-                      ) : (
-                        <StatusPill tone="neutral">Current</StatusPill>
-                      )}
+                      <button
+                        type="button"
+                        disabled={!record.holder.active}
+                        onClick={() => { setEditing(record); setCreating(false); }}
+                        className="inline-flex items-center gap-1.5 border border-charcoal/25 px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label text-charcoal transition-colors hover:border-charcoal hover:bg-charcoal hover:text-ivory disabled:cursor-not-allowed disabled:border-charcoal/15 disabled:text-charcoal/30"
+                      >
+                        <Pencil aria-hidden="true" className="h-3 w-3" /> Edit
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -194,46 +301,31 @@ export function InventoryBrowser() {
           </div>
 
           <ul className="divide-y divide-charcoal/10 xl:hidden">
-            {rows.map((record) => (
-              <li
-                key={record.id}
-                className={`px-4 py-3.5 ${record.stale ? "bg-safety/[0.04]" : ""}`}
-              >
+            {items.map((record) => (
+              <li key={record.id} className={`px-4 py-3.5 ${record.freshness.stale ? "bg-safety/[0.04]" : ""}`}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="font-mono text-[11px] uppercase tracking-label">
-                      {record.designation}
-                    </p>
+                    <p className="font-mono text-[11px] uppercase tracking-label">{record.designation}</p>
                     <p className="mt-1 text-[10px] text-charcoal/45">
-                      {record.manufacturer} · bin {record.bin}
+                      {record.holder.code} · {record.manufacturer} · {dimensionLabel(record)}
                     </p>
                   </div>
-                  {record.stale ? (
-                    <StatusPill tone="solid">Needs check</StatusPill>
-                  ) : (
-                    <StatusPill tone="neutral">Current</StatusPill>
-                  )}
+                  <button
+                    type="button"
+                    disabled={!record.holder.active}
+                    onClick={() => { setEditing(record); setCreating(false); }}
+                    className="inline-flex shrink-0 items-center gap-1.5 border border-charcoal/25 px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label disabled:cursor-not-allowed disabled:border-charcoal/15 disabled:text-charcoal/30"
+                  >
+                    <Pencil aria-hidden="true" className="h-3 w-3" /> Edit
+                  </button>
                 </div>
-
                 <div className="mt-2.5 flex flex-wrap gap-x-5 gap-y-1">
-                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-                    Recorded{" "}
-                    <span className="text-charcoal">{record.quantity}</span>
-                  </span>
-                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-                    Reserved{" "}
-                    <span className="text-charcoal">{record.reserved}</span>
-                  </span>
-                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-                    Available{" "}
-                    <span className="text-charcoal">{available(record)}</span>
-                  </span>
+                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Recorded <span className="text-charcoal">{record.recordedQuantity}</span></span>
+                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Confirmed <span className="text-charcoal">{record.confirmedQuantity}</span></span>
+                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Reserved <span className="text-charcoal">{record.reservedQuantity}</span></span>
+                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Available <span className="text-charcoal">{record.availableQuantity}</span></span>
                 </div>
-
-                <p className="mt-2 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-                  Updated {record.updatedAt}
-                  {record.stale && record.checkReason ? ` · ${record.checkReason}` : ""}
-                </p>
+                <div className="mt-2"><FreshnessCell record={record} /></div>
               </li>
             ))}
           </ul>
@@ -241,4 +333,19 @@ export function InventoryBrowser() {
       )}
     </Panel>
   );
-}
+
+    if (!formOpen) return panel;
+
+  return (
+    <div className="space-y-3">
+      <div className="border border-charcoal/15 bg-white">
+        <InventoryRecordForm
+          holders={holderList}
+          record={editing ?? undefined}
+          onSaved={handleSaved}
+          onCancel={() => { setCreating(false); setEditing(null); }}
+        />
+      </div>
+      {panel}
+    </div>
+  );}

@@ -2,44 +2,74 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import { PageHead } from "@/components/app/page-head";
 import { btn } from "@/components/app/button-styles";
-import { DemoNote } from "@/components/app/empty-state";
-import { ImportPanel } from "@/components/inventory/import-panel";
-import { InventoryBrowser } from "@/components/inventory/inventory-browser";
-import { inventorySnapshot } from "@/lib/spareaid-data";
+import { DemoNote, EmptyState } from "@/components/app/empty-state";
+import { InventoryPageClient } from "@/components/inventory/inventory-page-client";
+import type { HolderSummary, InventoryRecord } from "@/components/inventory/types";
+import { fetchApi } from "~/lib/server-api";
 
-export const metadata: Metadata = {
-  title: "Inventory",
-};
+export const metadata: Metadata = { title: "Inventory" };
+export const dynamic = "force-dynamic";
 
-export default function InventoryPage() {
+export default async function InventoryPage() {
+  const [inventory, holders] = await Promise.all([
+    fetchApi<InventoryRecord[]>("/api/inventory?page=1&pageSize=100"),
+    fetchApi<HolderSummary[]>("/api/holders"),
+  ]);
+
+  const total = inventory.ok ? Number(inventory.meta?.total ?? inventory.data.length) : 0;
+  const stale = inventory.ok ? inventory.data.filter((r) => r.freshness.stale).length : 0;
+  const updatedToday = inventory.ok
+    ? inventory.data.filter((r) => {
+        const d = new Date(r.updatedAt);
+        const now = new Date();
+        return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+      }).length
+    : 0;
+  const activeHolders = holders.ok ? holders.data.filter((h) => h.active).length : 0;
+
   return (
     <div>
       <PageHead
-        eyebrow="Stock records / Demo environment"
+        eyebrow="Stock records / Live database"
         title="INVENTORY"
-        description="Recorded, reserved and available quantity for your own stock. A stale record is marked before it is used in a match."
+        description="Holder-reported and physically checked quantities from PostgreSQL. Available means confirmed minus reserved. A stale record is marked before it is used in a match."
         actions={
-          <Link href="/verification" className={btn.outline}>
-            Verification queue
-          </Link>
+          <Link href="/verification" className={btn.outline}>Verification queue</Link>
         }
         meta={[
-          { label: "Total records", value: String(inventorySnapshot.totalRecords) },
-          { label: "Need a check", value: "06" },
-          { label: "Updated today", value: "09" },
-          { label: "Rows in demo", value: "07" },
+          { label: "Total records", value: inventory.ok ? String(total) : "—" },
+          { label: "Need a check", value: inventory.ok ? String(stale).padStart(2, "0") : "—" },
+          { label: "Updated today", value: inventory.ok ? String(updatedToday).padStart(2, "0") : "—" },
+          { label: "Active holders", value: holders.ok ? String(activeHolders).padStart(2, "0") : "—" },
         ]}
       />
 
-      <ImportPanel />
-
-      <div className="mt-3">
-        <InventoryBrowser />
-      </div>
+      {!inventory.ok || !holders.ok ? (
+        <EmptyState
+          title="Inventory unavailable"
+          copy={
+            !inventory.ok
+              ? `${inventory.message} No demo data is shown as a fallback.`
+              : "The holder list could not be loaded. No demo data is shown as a fallback."
+          }
+          action={
+            <Link href="/inventory" className={`${btn.dark} px-3 py-1.5`}>Try again</Link>
+          }
+        />
+      ) : (
+        <InventoryPageClient
+          initialItems={inventory.data}
+          initialTotal={total}
+          holders={holders.data}
+          loadError={null}
+        />
+      )}
 
       <DemoNote className="mt-4">
-        Your inventory only. Other holders&apos; stock is never shown. All quantities,
-        bins and timestamps are demo values. No file upload or database write occurs.
+        No authentication exists yet. Any person who can reach this app can edit stock.
+        Do not expose it publicly until sign-in and holder scoping exist. Private holder
+        contact details, coordinates and the name of the person who checked stock are
+        never shown here.
       </DemoNote>
     </div>
   );

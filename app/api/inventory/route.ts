@@ -1,11 +1,9 @@
 import { Prisma } from "@prisma/client";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
 import { handleRouteError } from "~/lib/route-error";
-import {
-  inventoryCreateSchema,
-  inventoryQuerySchema,
-} from "~/lib/validation/inventory";
+import { inventoryCreateSchema, inventoryQuerySchema } from "~/lib/validation/inventory";
 
 /**
  * /api/inventory
@@ -21,42 +19,6 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const inventorySelect = {
-  id: true,
-  designation: true,
-  normalizedDesignation: true,
-  manufacturer: true,
-  boreMm: true,
-  outerDiameterMm: true,
-  widthMm: true,
-  manufacturerPartNumber: true,
-  description: true,
-  condition: true,
-  binLocation: true,
-  recordedQuantity: true,
-  confirmedQuantity: true,
-  reservedQuantity: true,
-  recordedAt: true,
-  lastVerifiedAt: true,
-  lastVerifiedBy: true,
-  createdAt: true,
-  updatedAt: true,
-  holder: {
-    select: { id: true, code: true, name: true, area: true, city: true, country: true },
-  },
-} satisfies Prisma.InventoryItemSelect;
-
-type InventoryPayload = Prisma.InventoryItemGetPayload<{
-  select: typeof inventorySelect;
-}>;
-
-function toResponse(item: InventoryPayload) {
-  return {
-    ...item,
-    availableQuantity: item.confirmedQuantity - item.reservedQuantity,
-  };
-}
 
 function validationFailure(error: { issues: { path: (string | number)[]; message: string }[] }) {
   return apiFailure(
@@ -79,16 +41,36 @@ export async function GET(request: Request) {
 
     if (!parsed.success) return validationFailure(parsed.error);
 
-    const { page, pageSize, holderId, holderCode, designation, needsCheck, staleAfterDays } =
-      parsed.data;
+    const {
+      page,
+      pageSize,
+      holderId,
+      holderCode,
+      designation,
+      search,
+      condition,
+      needsCheck,
+      staleAfterDays,
+    } = parsed.data;
 
     const filters: Prisma.InventoryItemWhereInput[] = [];
 
     if (holderId) filters.push({ holderId });
     if (holderCode) filters.push({ holder: { code: holderCode } });
+    if (condition) filters.push({ condition });
     if (designation) {
       filters.push({
         designation: { contains: designation, mode: "insensitive" },
+      });
+    }
+    if (search) {
+      filters.push({
+        OR: [
+          { designation: { contains: search, mode: "insensitive" } },
+          { manufacturer: { contains: search, mode: "insensitive" } },
+          { manufacturerPartNumber: { contains: search, mode: "insensitive" } },
+          { holder: { code: { contains: search, mode: "insensitive" } } },
+        ],
       });
     }
     if (needsCheck === "true") {
@@ -113,15 +95,19 @@ export async function GET(request: Request) {
       }),
     ]);
 
-    return apiSuccess(items.map(toResponse), {
-      meta: {
-        page,
-        pageSize,
-        total,
-        totalPages: Math.max(1, Math.ceil(total / pageSize)),
-        staleAfterDays,
+    const now = new Date();
+    return apiSuccess(
+      items.map((item) => toInventoryResponse(item, staleAfterDays, now)),
+      {
+        meta: {
+          page,
+          pageSize,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / pageSize)),
+          staleAfterDays,
+        },
       },
-    });
+    );
   } catch (error) {
     return handleRouteError(error);
   }
@@ -201,6 +187,7 @@ export async function POST(request: Request) {
             condition: item.condition,
             recordedQuantity: item.recordedQuantity,
             confirmedQuantity: item.confirmedQuantity,
+            physicallyVerified: item.lastVerifiedAt !== null,
           },
         },
       });
@@ -208,7 +195,7 @@ export async function POST(request: Request) {
       return item;
     });
 
-    return apiSuccess(toResponse(created), { status: 201 });
+    return apiSuccess(toInventoryResponse(created, 90), { status: 201 });
   } catch (error) {
     return handleRouteError(error);
   }

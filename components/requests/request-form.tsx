@@ -2,47 +2,55 @@
 
 import { useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowRight, FileSpreadsheet, Info, Paperclip, Plus, X } from "lucide-react";
+import { ArrowRight, Info } from "lucide-react";
 import { btn } from "@/components/app/button-styles";
 import { Panel } from "@/components/app/panel";
 import { DemoNote } from "@/components/app/empty-state";
-
-type Mode = "manual" | "paste" | "sheet";
+import { sendJson } from "~/lib/client-api";
 
 type Values = {
   designation: string;
   manufacturer: string;
   quantity: string;
-  seal: string;
-  clearance: string;
-  suffix: string;
+  urgency: string;
+  boreMm: string;
+  outerDiameterMm: string;
+  widthMm: string;
+  machineLine: string;
   notes: string;
+  requesterEmail: string;
+  requesterName: string;
 };
 
 const emptyValues: Values = {
   designation: "",
   manufacturer: "",
   quantity: "4",
-  seal: "",
-  clearance: "",
-  suffix: "",
+  urgency: "PLANNED_MAINTENANCE",
+  boreMm: "",
+  outerDiameterMm: "",
+  widthMm: "",
+  machineLine: "",
   notes: "",
+  requesterEmail: "",
+  requesterName: "",
 };
-
-const exampleDescription =
-  "6205-2RS, need 4, production line stopped. Sealed both sides, normal clearance.";
-
-const modes: { id: Mode; label: string; icon: typeof Plus }[] = [
-  { id: "manual", label: "Manual entry", icon: Plus },
-  { id: "paste", label: "Paste description", icon: Paperclip },
-  { id: "sheet", label: "Spreadsheet", icon: FileSpreadsheet },
-];
 
 const inputBase =
   "w-full border bg-white px-3 py-2.5 text-[13px] text-charcoal placeholder:text-charcoal/30 focus:outline-none focus:ring-0";
 
 function normalizeDesignation(value: string) {
   return value.trim().toUpperCase().replace(/\s+/g, " ");
+}
+
+function dimensionError(value: string, label: string): string | null {
+  const text = value.trim();
+  if (!text) return null;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1 || n > 5000) {
+    return `${label} must be a whole number from 1 to 5000 mm, or empty if not stated.`;
+  }
+  return null;
 }
 
 function validate(values: Values) {
@@ -55,6 +63,8 @@ function validate(values: Values) {
     errors.designation = "A designation needs at least 3 characters.";
   } else if (!/^[A-Z0-9][A-Z0-9 ./-]*$/.test(designation)) {
     errors.designation = "Use letters, numbers, spaces, dots, slashes or dashes only.";
+  } else if (designation.length > 120) {
+    errors.designation = "A designation can have at most 120 characters.";
   }
 
   const quantity = Number(values.quantity);
@@ -62,36 +72,47 @@ function validate(values: Values) {
     errors.quantity = "Enter the required quantity.";
   } else if (!Number.isInteger(quantity) || quantity < 1) {
     errors.quantity = "Enter a whole number, 1 or more.";
-  } else if (quantity > 500) {
-    errors.quantity = "For this demo, enter 500 pieces or fewer.";
+  } else if (quantity > 100000) {
+    errors.quantity = "Quantity is too large.";
   }
 
-  if (values.manufacturer.length > 60) {
-    errors.manufacturer = "Keep the manufacturer name under 60 characters.";
-  }
+  const boreErr = dimensionError(values.boreMm, "Bore");
+  if (boreErr) errors.boreMm = boreErr;
+  const odErr = dimensionError(values.outerDiameterMm, "Outer diameter");
+  if (odErr) errors.outerDiameterMm = odErr;
+  const wErr = dimensionError(values.widthMm, "Width");
+  if (wErr) errors.widthMm = wErr;
 
+  if (values.manufacturer.length > 160) {
+    errors.manufacturer = "Keep the manufacturer name under 160 characters.";
+  }
+  if (values.machineLine.length > 160) {
+    errors.machineLine = "Keep the machine line under 160 characters.";
+  }
+  if (values.notes.length > 2000) {
+    errors.notes = "Keep notes under 2000 characters.";
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.requesterEmail.trim())) {
+    errors.requesterEmail = "Enter a valid email address. It identifies the requester until sign-in exists.";
+  }
+  if (values.requesterName.trim().length > 160) {
+    errors.requesterName = "Keep the name under 160 characters.";
+  }
   return errors;
 }
 
 export function RequestForm() {
   const router = useRouter();
-  const [mode, setMode] = useState<Mode>("manual");
-  const [values, setValues] = useState<Values>(emptyValues);
+  const [values, setValues] = useState(emptyValues);
   const [errors, setErrors] = useState<Partial<Record<keyof Values, string>>>({});
   const [submitAttempted, setSubmitAttempted] = useState(false);
-  const [pasteText, setPasteText] = useState("");
-  const [fileName, setFileName] = useState<string | null>(null);
-  const [demoFillUsed, setDemoFillUsed] = useState(false);
   const [pending, setPending] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
   const summaryRef = useRef<HTMLDivElement>(null);
 
   const normalized = normalizeDesignation(values.designation);
   const errorCount = Object.keys(errors).length;
-
-  const liveErrors = useMemo(
-    () => (submitAttempted ? errors : {}),
-    [errors, submitAttempted],
-  );
+  const liveErrors = useMemo(() => (submitAttempted ? errors : {}), [errors, submitAttempted]);
 
   function setField(field: keyof Values, value: string) {
     setValues((current) => {
@@ -101,413 +122,221 @@ export function RequestForm() {
     });
   }
 
-  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const nextErrors = validate(values);
     setErrors(nextErrors);
     setSubmitAttempted(true);
-
+    setApiError(null);
     if (Object.keys(nextErrors).length > 0) {
       window.requestAnimationFrame(() => summaryRef.current?.focus());
       return;
     }
 
-    setPending(true);
-    window.setTimeout(() => {
-      router.push(`/requests/SR-2418/matches?from=${encodeURIComponent(normalized)}`);
-    }, 450);
-  }
+    const body: Record<string, unknown> = {
+      designation: normalized,
+      quantity: Number(values.quantity),
+      urgency: values.urgency,
+      requesterEmail: values.requesterEmail.trim().toLowerCase(),
+      ...(values.manufacturer.trim() ? { manufacturer: values.manufacturer.trim() } : {}),
+      ...(values.boreMm.trim() ? { boreMm: Number(values.boreMm) } : {}),
+      ...(values.outerDiameterMm.trim() ? { outerDiameterMm: Number(values.outerDiameterMm) } : {}),
+      ...(values.widthMm.trim() ? { widthMm: Number(values.widthMm) } : {}),
+      ...(values.machineLine.trim() ? { machineLine: values.machineLine.trim() } : {}),
+      ...(values.notes.trim() ? { notes: values.notes.trim() } : {}),
+      ...(values.requesterName.trim() ? { requesterName: values.requesterName.trim() } : {}),
+    };
 
-  function loadDemoFill() {
-    setValues((current) => ({
-      ...current,
-      designation: "6205-2RS",
-      quantity: "4",
-      notes: "Production line stopped. Need 4 pieces as soon as possible.",
-    }));
-    setPasteText(exampleDescription);
-    setDemoFillUsed(true);
-    setErrors({});
+    setPending(true);
+    const result = await sendJson<{ id: string }>("/api/requests", "POST", body);
+    setPending(false);
+
+    if (!result.ok) {
+      setApiError(result.message);
+      const mapped: Partial<Record<keyof Values, string>> = {};
+      for (const [path, message] of Object.entries(result.fields)) {
+        if (path in emptyValues && typeof message === "string") mapped[path as keyof Values] = message;
+      }
+      setErrors((c) => ({ ...c, ...mapped }));
+      return;
+    }
+    router.push(`/requests/${encodeURIComponent(result.data.id)}/matches`);
   }
 
   function clearForm() {
     setValues(emptyValues);
     setErrors({});
     setSubmitAttempted(false);
-    setPasteText("");
-    setFileName(null);
-    setDemoFillUsed(false);
+    setApiError(null);
   }
+
+  function loadExample() {
+    setValues({
+      ...emptyValues,
+      designation: "6205-2RS",
+      quantity: "4",
+      urgency: "LINE_STOPPED",
+      boreMm: "25",
+      outerDiameterMm: "52",
+      widthMm: "15",
+      notes: "Production line stopped. Need 4 pieces as soon as possible.",
+    });
+    setErrors({});
+  }
+
+  const fieldError = (id: keyof Values) => liveErrors[id];
 
   return (
     <div className="grid gap-4 lg:grid-cols-12">
       <div className="lg:col-span-7 xl:col-span-8">
-        <form
-          onSubmit={handleSubmit}
-          noValidate
-          className="border border-charcoal/15 bg-white"
-        >
-          <div
-            role="tablist"
-            aria-label="Input method"
-            className="flex flex-wrap border-b border-charcoal/15"
-          >
-            {modes.map((item) => {
-              const Icon = item.icon;
-              const active = mode === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setMode(item.id)}
-                  className={`flex flex-1 items-center justify-center gap-2 border-charcoal/15 px-3 py-3 font-mono text-[9px] uppercase tracking-label transition-colors sm:text-[10px] ${
-                    active
-                      ? "bg-charcoal text-ivory"
-                      : "bg-white text-charcoal/55 hover:text-charcoal"
-                  } ${item.id !== "manual" ? "border-l" : ""}`}
-                >
-                  <Icon aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  {item.label}
-                </button>
-              );
-            })}
-          </div>
-
+        <form onSubmit={handleSubmit} noValidate className="border border-charcoal/15 bg-white">
           <div className="border-b border-charcoal/10 px-4 py-3 sm:px-5">
             <p className="font-mono text-[9px] uppercase leading-relaxed tracking-label text-charcoal/45">
-              {mode === "manual" &&
-                "Type the designation. Rules check the envelope before any holder is asked."}
-              {mode === "paste" &&
-                "Paste a shop-floor description or a message. Demo only: no text analysis runs."}
-              {mode === "sheet" &&
-                "Select a file to see the import placeholder. Demo only: the file is not read."}
+              The request is stored in PostgreSQL, then the real matching API runs. No demo fallback.
             </p>
           </div>
 
-          {mode === "paste" ? (
-            <div className="border-b border-charcoal/15 px-4 py-4 sm:px-5">
-              <label
-                htmlFor="description"
-                className="font-mono text-[9px] uppercase tracking-label text-charcoal/55"
-              >
-                Description
-              </label>
-              <textarea
-                id="description"
-                rows={3}
-                value={pasteText}
-                onChange={(event) => setPasteText(event.target.value)}
-                placeholder={exampleDescription}
-                className={`${inputBase} mt-2 border-charcoal/25`}
-              />
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-                  Nothing is extracted from this text in the demo.
-                </p>
-                <button type="button" onClick={loadDemoFill} className={btn.outline + " px-3 py-1.5"}>
-                  Load fixed example
-                </button>
-              </div>
-              {demoFillUsed ? (
-                <p className="mt-2 flex items-start gap-2 border border-safety-ink/35 bg-safety/[0.06] px-2.5 py-2 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/70">
-                  <Info aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0 text-safety-ink" />
-                  Fields filled from the fixed example. This is not an AI extraction.
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-
-          {mode === "sheet" ? (
-            <div className="border-b border-charcoal/15 px-4 py-4 sm:px-5">
-              {fileName ? (
-                <div className="flex items-center justify-between gap-3 border border-charcoal/20 bg-ivory/60 px-3 py-2.5">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <FileSpreadsheet aria-hidden="true" className="h-4 w-4 shrink-0 text-charcoal/50" />
-                    <span className="truncate font-mono text-[10px] uppercase tracking-label">
-                      {fileName}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setFileName(null)}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center border border-charcoal/20 text-charcoal/60 hover:text-charcoal"
-                    aria-label="Remove selected file"
-                  >
-                    <X aria-hidden="true" className="h-3 w-3" />
-                  </button>
-                </div>
-              ) : (
-                <label
-                  htmlFor="sheet"
-                  className="flex cursor-pointer flex-col items-center justify-center border border-dashed border-charcoal/30 bg-ivory/40 px-4 py-6 text-center transition-colors hover:border-charcoal/60 hover:bg-ivory"
-                >
-                  <FileSpreadsheet aria-hidden="true" className="h-6 w-6 text-charcoal/40" />
-                  <span className="mt-2 font-mono text-[10px] uppercase tracking-label text-charcoal">
-                    Select inventory or request file
-                  </span>
-                  <span className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-                    .xlsx or .csv · placeholder only
-                  </span>
-                  <input
-                    id="sheet"
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    className="sr-only"
-                    onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      setFileName(file ? file.name : null);
-                    }}
-                  />
-                </label>
-              )}
-              <p className="mt-2 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/40">
-                No upload, parse or preview runs. Include the designation and quantity
-                fields below for this demo request.
-              </p>
-            </div>
-          ) : null}
-
           <div className="space-y-4 px-4 py-5 sm:px-5">
             {submitAttempted && errorCount > 0 ? (
-              <div
-                ref={summaryRef}
-                tabIndex={-1}
-                role="alert"
-                className="border border-safety-ink/45 bg-safety/[0.07] px-3 py-2.5"
-              >
+              <div ref={summaryRef} tabIndex={-1} role="alert" className="border border-safety-ink/45 bg-safety/[0.07] px-3 py-2.5">
                 <p className="font-mono text-[9px] uppercase tracking-label text-safety-ink">
                   {errorCount} field{errorCount === 1 ? " needs" : "s need"} attention
                 </p>
-                <p className="mt-1 text-[12px] leading-relaxed text-charcoal/70">
-                  Correct the marked fields, then select FIND MATCHES again.
-                </p>
+                <p className="mt-1 text-[12px] leading-relaxed text-charcoal/70">Correct the marked fields, then select FIND MATCHES again.</p>
               </div>
+            ) : null}
+            {apiError ? (
+              <p role="alert" className="border border-safety-ink/45 bg-safety/[0.07] px-3 py-2.5 font-mono text-[9px] uppercase leading-relaxed tracking-label text-charcoal/70">{apiError}</p>
             ) : null}
 
             <div>
-              <div className="flex items-baseline justify-between gap-3">
-                <label
-                  htmlFor="designation"
-                  className="font-mono text-[9px] uppercase tracking-label text-charcoal/60"
-                >
-                  Part designation <span className="text-safety-ink">*</span>
-                </label>
-                <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-                  Required
-                </span>
-              </div>
+              <label htmlFor="designation" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
+                Part designation <span className="text-safety-ink">*</span>
+              </label>
               <input
-                id="designation"
-                name="designation"
-                value={values.designation}
-                onChange={(event) => setField("designation", event.target.value)}
-                onBlur={() => {
-                  if (submitAttempted) setErrors(validate(values));
-                }}
-                placeholder="6205-2RS"
-                autoComplete="off"
-                spellCheck={false}
-                aria-invalid={Boolean(liveErrors.designation)}
-                aria-describedby={
-                  liveErrors.designation ? "designation-error" : "designation-help"
-                }
-                className={`${inputBase} mt-2 font-mono uppercase tracking-wide ${
-                  liveErrors.designation ? "border-safety-ink" : "border-charcoal/25"
-                }`}
+                id="designation" name="designation" value={values.designation}
+                onChange={(e) => setField("designation", e.target.value)}
+                onBlur={() => { if (submitAttempted) setErrors(validate(values)); }}
+                placeholder="6205-2RS" autoComplete="off" spellCheck={false}
+                aria-invalid={Boolean(fieldError("designation"))}
+                aria-describedby={fieldError("designation") ? "designation-error" : "designation-help"}
+                className={`${inputBase} mt-2 font-mono uppercase tracking-wide ${fieldError("designation") ? "border-safety-ink" : "border-charcoal/25"}`}
               />
-              {liveErrors.designation ? (
-                <p
-                  id="designation-error"
-                  className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink"
-                >
-                  {liveErrors.designation}
-                </p>
+              {fieldError("designation") ? (
+                <p id="designation-error" className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("designation")}</p>
               ) : (
-                <p
-                  id="designation-help"
-                  className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/35"
-                >
-                  The marking on the old part is the best input.
-                </p>
+                <p id="designation-help" className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/35">The marking on the old part is the best input.</p>
               )}
-
               {normalized.length >= 3 ? (
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border border-charcoal/15 bg-ivory/70 px-2.5 py-2">
-                  <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">
-                    Normalized value
-                  </span>
-                  <span className="font-mono text-[10px] uppercase tracking-label text-charcoal">
-                    {normalized}
-                  </span>
+                  <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">Normalized value</span>
+                  <span className="font-mono text-[10px] uppercase tracking-label text-charcoal">{normalized}</span>
                 </div>
               ) : null}
             </div>
 
+            <fieldset className="border border-charcoal/15 p-3">
+              <legend className="px-1.5 font-mono text-[9px] uppercase tracking-label text-charcoal/55">
+                Boundary dimensions (mm) · optional
+              </legend>
+              <div className="grid gap-3 sm:grid-cols-3">
+                {[
+                  { id: "boreMm" as const, label: "Bore", placeholder: "25" },
+                  { id: "outerDiameterMm" as const, label: "Outer diameter", placeholder: "52" },
+                  { id: "widthMm" as const, label: "Width", placeholder: "15" },
+                ].map((field) => (
+                  <div key={field.id}>
+                    <label htmlFor={field.id} className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">{field.label}</label>
+                    <input
+                      id={field.id} inputMode="numeric" value={values[field.id]}
+                      onChange={(e) => setField(field.id, e.target.value)}
+                      placeholder={field.placeholder}
+                      aria-invalid={Boolean(fieldError(field.id))}
+                      className={`${inputBase} mt-1 tabular-nums ${fieldError(field.id) ? "border-safety-ink" : "border-charcoal/25"}`}
+                    />
+                    {fieldError(field.id) ? (
+                      <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError(field.id)}</p>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+              <p className="mt-2 flex items-start gap-2 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/40">
+                <Info aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
+                Leave a value empty when the datasheet does not state it. SpareAid never invents a dimension.
+                Missing attributes can put a candidate in T4 (unverified), and a request without dimensions cannot reach T1.
+              </p>
+            </fieldset>
+
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label
-                  htmlFor="manufacturer"
-                  className="font-mono text-[9px] uppercase tracking-label text-charcoal/60"
-                >
+                <label htmlFor="manufacturer" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
                   Manufacturer <span className="text-charcoal/35">(optional)</span>
                 </label>
-                <input
-                  id="manufacturer"
-                  value={values.manufacturer}
-                  onChange={(event) => setField("manufacturer", event.target.value)}
-                  placeholder="Any manufacturer"
-                  autoComplete="off"
-                  aria-invalid={Boolean(liveErrors.manufacturer)}
-                  aria-describedby={
-                    liveErrors.manufacturer ? "manufacturer-error" : undefined
-                  }
-                  className={`${inputBase} mt-2 ${
-                    liveErrors.manufacturer ? "border-safety-ink" : "border-charcoal/25"
-                  }`}
-                />
-                {liveErrors.manufacturer ? (
-                  <p
-                    id="manufacturer-error"
-                    className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink"
-                  >
-                    {liveErrors.manufacturer}
-                  </p>
-                ) : null}
+                <input id="manufacturer" value={values.manufacturer} onChange={(e) => setField("manufacturer", e.target.value)} placeholder="Any manufacturer" autoComplete="off" aria-invalid={Boolean(fieldError("manufacturer"))} className={`${inputBase} mt-2 ${fieldError("manufacturer") ? "border-safety-ink" : "border-charcoal/25"}`} />
+                {fieldError("manufacturer") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("manufacturer")}</p> : null}
               </div>
-
               <div>
-                <label
-                  htmlFor="quantity"
-                  className="font-mono text-[9px] uppercase tracking-label text-charcoal/60"
-                >
+                <label htmlFor="quantity" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
                   Required quantity <span className="text-safety-ink">*</span>
                 </label>
-                <input
-                  id="quantity"
-                  inputMode="numeric"
-                  value={values.quantity}
-                  onChange={(event) => setField("quantity", event.target.value)}
-                  aria-invalid={Boolean(liveErrors.quantity)}
-                  aria-describedby={liveErrors.quantity ? "quantity-error" : undefined}
-                  className={`${inputBase} mt-2 tabular-nums ${
-                    liveErrors.quantity ? "border-safety-ink" : "border-charcoal/25"
-                  }`}
-                />
-                {liveErrors.quantity ? (
-                  <p
-                    id="quantity-error"
-                    className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink"
-                  >
-                    {liveErrors.quantity}
-                  </p>
-                ) : null}
+                <input id="quantity" inputMode="numeric" value={values.quantity} onChange={(e) => setField("quantity", e.target.value)} aria-invalid={Boolean(fieldError("quantity"))} className={`${inputBase} mt-2 tabular-nums ${fieldError("quantity") ? "border-safety-ink" : "border-charcoal/25"}`} />
+                {fieldError("quantity") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("quantity")}</p> : null}
               </div>
-
               <div>
-                <label
-                  htmlFor="seal"
-                  className="font-mono text-[9px] uppercase tracking-label text-charcoal/60"
-                >
-                  Seal / shield configuration
-                </label>
-                <select
-                  id="seal"
-                  value={values.seal}
-                  onChange={(event) => setField("seal", event.target.value)}
-                  className={`${inputBase} mt-2 border-charcoal/25 appearance-none`}
-                >
-                  <option value="">Not specified</option>
-                  <option value="2rs">2RS — contact seal, both sides</option>
-                  <option value="2z">2Z — metal shield, both sides</option>
-                  <option value="rs">RS — seal, one side</option>
-                  <option value="open">Open</option>
+                <label htmlFor="urgency" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">Urgency <span className="text-safety-ink">*</span></label>
+                <select id="urgency" value={values.urgency} onChange={(e) => setField("urgency", e.target.value)} className={`${inputBase} mt-2 border-charcoal/25 appearance-none`}>
+                  <option value="LINE_STOPPED">Line stopped</option>
+                  <option value="PLANNED_MAINTENANCE">Planned maintenance</option>
+                  <option value="STOCK_TOP_UP">Stock top-up</option>
                 </select>
               </div>
-
               <div>
-                <label
-                  htmlFor="clearance"
-                  className="font-mono text-[9px] uppercase tracking-label text-charcoal/60"
-                >
-                  Clearance class
-                </label>
-                <select
-                  id="clearance"
-                  value={values.clearance}
-                  onChange={(event) => setField("clearance", event.target.value)}
-                  className={`${inputBase} mt-2 border-charcoal/25 appearance-none`}
-                >
-                  <option value="">Not specified</option>
-                  <option value="cn">CN — normal</option>
-                  <option value="c3">C3 — increased</option>
-                  <option value="c4">C4 — large</option>
-                </select>
+                <label htmlFor="machineLine" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">Machine / line <span className="text-charcoal/35">(optional)</span></label>
+                <input id="machineLine" value={values.machineLine} onChange={(e) => setField("machineLine", e.target.value)} placeholder="Example: Line 4" autoComplete="off" className={`${inputBase} mt-2 border-charcoal/25`} />
+                {fieldError("machineLine") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("machineLine")}</p> : null}
               </div>
             </div>
 
             <div>
-              <label
-                htmlFor="suffix"
-                className="font-mono text-[9px] uppercase tracking-label text-charcoal/60"
-              >
-                Cage or other suffix
-              </label>
-              <input
-                id="suffix"
-                value={values.suffix}
-                onChange={(event) => setField("suffix", event.target.value)}
-                placeholder="Example: /C3, TN9, J20"
-                autoComplete="off"
-                className={`${inputBase} mt-2 border-charcoal/25`}
-              />
+              <label htmlFor="notes" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">Additional notes</label>
+              <textarea id="notes" rows={3} value={values.notes} onChange={(e) => setField("notes", e.target.value)} placeholder="Machine, duty or what the old part was doing." className={`${inputBase} mt-2 border-charcoal/25`} />
+              <p className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/35">Do not add personal data.</p>
+              {fieldError("notes") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("notes")}</p> : null}
             </div>
 
-            <div>
-              <label
-                htmlFor="notes"
-                className="font-mono text-[9px] uppercase tracking-label text-charcoal/60"
-              >
-                Additional notes
-              </label>
-              <textarea
-                id="notes"
-                rows={3}
-                value={values.notes}
-                onChange={(event) => setField("notes", event.target.value)}
-                placeholder="Machine, duty, urgency or what the old part was doing."
-                className={`${inputBase} mt-2 border-charcoal/25`}
-              />
-              <p className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-                Do not add personal data. This demo stores nothing.
-              </p>
+            <div className="grid gap-4 border-t border-charcoal/10 pt-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="requesterEmail" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
+                  Your email <span className="text-safety-ink">*</span>
+                </label>
+                <input id="requesterEmail" type="email" value={values.requesterEmail} onChange={(e) => setField("requesterEmail", e.target.value)} placeholder="name@plant.example" autoComplete="email" aria-invalid={Boolean(fieldError("requesterEmail"))} className={`${inputBase} mt-2 ${fieldError("requesterEmail") ? "border-safety-ink" : "border-charcoal/25"}`} />
+                <p className="mt-1.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/35">
+                  Sign-in does not exist yet. The email identifies the requester and is recorded in the audit log. Do not use it as proof of identity.
+                </p>
+                {fieldError("requesterEmail") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("requesterEmail")}</p> : null}
+              </div>
+              <div>
+                <label htmlFor="requesterName" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">Your name <span className="text-charcoal/35">(optional)</span></label>
+                <input id="requesterName" value={values.requesterName} onChange={(e) => setField("requesterName", e.target.value)} placeholder="Optional" autoComplete="name" className={`${inputBase} mt-2 border-charcoal/25`} />
+                {fieldError("requesterName") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("requesterName")}</p> : null}
+              </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-charcoal/15 bg-ivory/40 px-4 py-4 sm:px-5">
-            <div>
-              <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">
-                {mode === "sheet" && fileName ? `File noted: ${fileName}` : "Demo request"}
-              </p>
-              <button
-                type="button"
-                onClick={clearForm}
-                className="mt-1 font-mono text-[9px] uppercase tracking-label text-charcoal/50 underline decoration-charcoal/25 underline-offset-4 hover:text-charcoal"
-              >
-                Clear form
-              </button>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              <button type="button" onClick={clearForm} className="font-mono text-[9px] uppercase tracking-label text-charcoal/50 underline decoration-charcoal/25 underline-offset-4 hover:text-charcoal">Clear form</button>
+              <button type="button" onClick={loadExample} className="font-mono text-[9px] uppercase tracking-label text-charcoal/50 underline decoration-charcoal/25 underline-offset-4 hover:text-charcoal">Load example 6205-2RS</button>
             </div>
             <button type="submit" disabled={pending} className={btn.solid}>
-              {pending ? "Opening demo matches" : "Find matches"}
+              {pending ? "Saving request" : "Find matches"}
               <ArrowRight aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={2} />
             </button>
           </div>
         </form>
 
         <DemoNote className="mt-3">
-          Submitting opens a fixed demo match set for SR-2418. No supplier is contacted
-          and no database is queried.
+          Submitting saves the request to PostgreSQL and opens its real match results. If saving fails, the error is shown and nothing is matched.
         </DemoNote>
       </div>
 
@@ -515,67 +344,40 @@ export function RequestForm() {
         <Panel title="Request checklist" meta="What the rules need" bodyClassName="p-0">
           <ol className="divide-y divide-charcoal/10">
             {[
-              {
-                id: "01",
-                title: "Designation",
-                copy: "The full marking, including seal and suffix. This drives the envelope check.",
-              },
-              {
-                id: "02",
-                title: "Quantity",
-                copy: "Pieces needed now. A holder below this number cannot fill the request alone.",
-              },
-              {
-                id: "03",
-                title: "Interface",
-                copy: "Sealing and clearance change the duty. State them if you know them.",
-              },
-              {
-                id: "04",
-                title: "Source",
-                copy: "A cross-reference needs a cited document. Similar names are not enough.",
-              },
+              { id: "01", title: "Designation", copy: "The full marking, including seal and suffix. This drives the base check." },
+              { id: "02", title: "Dimensions", copy: "Bore, outer diameter and width in mm. Leave empty if not stated. Missing values can lead to T4." },
+              { id: "03", title: "Quantity and urgency", copy: "Pieces needed now, and how urgent the stop is." },
+              { id: "04", title: "Source", copy: "A cross-reference needs a cited document. Similar names are not enough." },
             ].map((item) => (
               <li key={item.id} className="flex gap-3 px-4 py-3.5">
-                <span className="font-mono text-[9px] tracking-label text-safety-ink">
-                  {item.id}
-                </span>
+                <span className="font-mono text-[9px] tracking-label text-safety-ink">{item.id}</span>
                 <div>
-                  <p className="font-mono text-[10px] uppercase tracking-label text-charcoal">
-                    {item.title}
-                  </p>
-                  <p className="mt-1 text-[11px] leading-relaxed text-charcoal/55">
-                    {item.copy}
-                  </p>
+                  <p className="font-mono text-[10px] uppercase tracking-label text-charcoal">{item.title}</p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-charcoal/55">{item.copy}</p>
                 </div>
               </li>
             ))}
           </ol>
         </Panel>
 
-        <Panel title="What happens next" meta="Demo sequence" bodyClassName="p-0">
+        <Panel title="What happens next" meta="Live sequence" bodyClassName="p-0">
           <ol className="divide-y divide-charcoal/10">
             {[
-              ["Rules check", "Envelope, duty, interface and traceability run in order."],
-              ["Tier the candidates", "Exact first, then cited cross-reference, then qualified."],
-              ["Ask holders", "A person checks the shelf. The answer carries a time."],
+              ["Request saved", "Designation, dimensions and quantity go to PostgreSQL with an audit row."],
+              ["Rules check", "MA-1.2 compares every stated attribute. Missing data is never guessed."],
+              ["Tier the candidates", "T1 exact, T2 only with cited evidence, T3 needs your acknowledgement."],
             ].map(([title, copy], index) => (
               <li key={title} className="flex gap-3 px-4 py-3">
-                <span className="font-mono text-[9px] tracking-label text-charcoal/35">
-                  {String(index + 1).padStart(2, "0")}
-                </span>
+                <span className="font-mono text-[9px] tracking-label text-charcoal/35">{String(index + 1).padStart(2, "0")}</span>
                 <div>
                   <p className="text-[12px] text-charcoal">{title}</p>
-                  <p className="mt-0.5 text-[11px] leading-relaxed text-charcoal/50">
-                    {copy}
-                  </p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-charcoal/50">{copy}</p>
                 </div>
               </li>
             ))}
           </ol>
           <p className="border-t border-charcoal/15 px-4 py-2.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/35">
-            Illustrative workflow. Tiers are assigned by fixed rules, not by a model
-            score.
+            Tiers come from fixed rules, not a model score. No stock is reserved here.
           </p>
         </Panel>
       </aside>
