@@ -1,9 +1,10 @@
-import { Prisma } from "@prisma/client";
 import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { ScopedAccessError } from "~/lib/inventory/queries";
 import { normalizeDesignation } from "~/lib/normalize";
 import { createReference } from "~/lib/reference";
+import { listScopedRequests, spareRequestSelect as requestSelect } from "~/lib/requests/queries";
 import { handleRouteError } from "~/lib/route-error";
 import {
   requestQuerySchema,
@@ -27,30 +28,6 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const requestSelect = {
-  id: true,
-  reference: true,
-  designation: true,
-  normalizedDesignation: true,
-  manufacturer: true,
-  boreMm: true,
-  outerDiameterMm: true,
-  widthMm: true,
-  quantity: true,
-  urgency: true,
-  status: true,
-  machineLine: true,
-  notes: true,
-  neededBy: true,
-  closedAt: true,
-  createdAt: true,
-  updatedAt: true,
-  requester: {
-    select: { id: true, email: true, name: true, role: true },
-  },
-  _count: { select: { verifications: true, reservations: true } },
-} satisfies Prisma.SpareRequestSelect;
 
 function validationFailure(error: { issues: { path: (string | number)[]; message: string }[] }) {
   return apiFailure(
@@ -85,56 +62,17 @@ export async function GET(request: Request) {
 
     if (!parsed.success) return validationFailure(parsed.error);
 
-    const { page, pageSize, status, urgency, designation, requesterEmail } =
-      parsed.data;
-
-    const filters: Prisma.SpareRequestWhereInput[] = [];
-
-    if (user.role === "ENGINEER") {
-      if (requesterEmail && requesterEmail !== user.email.toLowerCase()) {
-        return apiFailure(
-          403,
-          "FORBIDDEN",
-          "An engineer can only read its own requests.",
-        );
-      }
-      filters.push({ requesterId: user.id });
-    } else if (requesterEmail) {
-      filters.push({ requester: { email: requesterEmail } });
-    }
-
-    if (status) filters.push({ status });
-    if (urgency) filters.push({ urgency });
-    if (designation) {
-      filters.push({
-        designation: { contains: designation, mode: "insensitive" },
-      });
-    }
-
-    const where: Prisma.SpareRequestWhereInput =
-      filters.length > 0 ? { AND: filters } : {};
-
     const db = getDb();
-    const [total, requests] = await db.$transaction([
-      db.spareRequest.count({ where }),
-      db.spareRequest.findMany({
-        where,
-        select: requestSelect,
-        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
-    ]);
-
-    return apiSuccess(requests, {
-      meta: {
-        page,
-        pageSize,
-        total,
-        totalPages: Math.max(1, Math.ceil(total / pageSize)),
-      },
-    });
+    const result = await listScopedRequests(db, user, parsed.data);
+    return apiSuccess(result.items, { meta: result.meta });
   } catch (error) {
+    if (error instanceof ScopedAccessError) {
+      return apiFailure(
+        error.status,
+        error.code as "FORBIDDEN",
+        error.message,
+      );
+    }
     return handleRouteError(error);
   }
 }

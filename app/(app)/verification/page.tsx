@@ -8,7 +8,8 @@ import {
   type VerificationQueueItem,
 } from "@/components/verification/verification-console";
 import { requirePageUser } from "~/lib/auth";
-import { fetchApi } from "~/lib/server-api";
+import { getDb } from "~/lib/db";
+import { listScopedVerifications } from "~/lib/verification/queries";
 
 export const metadata: Metadata = {
   title: "Verification",
@@ -18,8 +19,17 @@ export const dynamic = "force-dynamic";
 
 export default async function VerificationPage() {
   const user = await requirePageUser("/verification");
-  const result = await fetchApi<VerificationQueueItem[]>("/api/verifications");
-  const records = result.ok ? result.data : [];
+  let records: VerificationQueueItem[] = [];
+  let loadError: string | null = null;
+  if (user.role === "HOLDER" && !user.holderId) {
+    loadError = "This holder account has no holder linked. Ask an administrator to link it.";
+  } else {
+    try {
+      records = (await listScopedVerifications(getDb(), user)) as VerificationQueueItem[];
+    } catch {
+      loadError = "Verification records could not be loaded.";
+    }
+  }
 
   const pendingCount = records.filter((r) => r.status === "PENDING").length;
   const confirmedCount = records.filter(
@@ -50,10 +60,10 @@ export default async function VerificationPage() {
           )
         }
         meta={[
-          { label: "Total checks", value: result.ok ? String(records.length).padStart(2, "0") : "—" },
-          { label: "Pending", value: result.ok ? String(pendingCount).padStart(2, "0") : "—" },
-          { label: "Confirmed", value: result.ok ? String(confirmedCount).padStart(2, "0") : "—" },
-          { label: "Timed out / issue", value: result.ok ? String(attentionCount).padStart(2, "0") : "—" },
+          { label: "Total checks", value: loadError ? "—" : String(records.length).padStart(2, "0") },
+          { label: "Pending", value: loadError ? "—" : String(pendingCount).padStart(2, "0") },
+          { label: "Confirmed", value: loadError ? "—" : String(confirmedCount).padStart(2, "0") },
+          { label: "Timed out / issue", value: loadError ? "—" : String(attentionCount).padStart(2, "0") },
         ]}
       />
 
@@ -65,7 +75,7 @@ export default async function VerificationPage() {
       <VerificationConsole
         records={records}
         userRole={user.role}
-        loadError={result.ok ? null : result.message}
+        loadError={loadError}
       />
 
       <p className="mt-4 border-t border-charcoal/15 pt-3 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/40">

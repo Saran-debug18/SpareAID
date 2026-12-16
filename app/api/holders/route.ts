@@ -2,6 +2,7 @@ import { requireAdmin } from "~/lib/admin-auth";
 import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { listPublicHolders, ScopedAccessError } from "~/lib/inventory/queries";
 import { handleRouteError } from "~/lib/route-error";
 import { holderRegistrationSchema } from "~/lib/validation/holder";
 
@@ -58,38 +59,16 @@ export async function GET() {
     const user = auth.user;
 
     const db = getDb();
-
-    if (user.role === "ADMIN") {
-      const holders = await db.holder.findMany({
-        select: holderSelect,
-        orderBy: [{ active: "desc" }, { code: "asc" }],
-        take: 300,
-      });
-      return apiSuccess(holders, { meta: { total: holders.length } });
-    }
-
-    if (user.role === "HOLDER") {
-      if (!user.holderId) {
-        return apiFailure(
-          403,
-          "FORBIDDEN",
-          "This holder account has no holder linked. Ask an administrator to link it.",
-        );
-      }
-      const holders = await db.holder.findMany({
-        where: { id: user.holderId },
-        select: holderSelect,
-        take: 1,
-      });
-      return apiSuccess(holders, { meta: { total: holders.length } });
-    }
-
-    return apiFailure(
-      403,
-      "FORBIDDEN",
-      "Only holder and administrator accounts can list holders.",
-    );
+    const holders = await listPublicHolders(db, user);
+    return apiSuccess(holders, { meta: { total: holders.length } });
   } catch (error) {
+    if (error instanceof ScopedAccessError) {
+      return apiFailure(
+        error.status,
+        error.code as "FORBIDDEN",
+        error.message,
+      );
+    }
     return handleRouteError(error);
   }
 }

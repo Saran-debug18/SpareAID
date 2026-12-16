@@ -7,7 +7,8 @@ import { AccessDenied } from "@/components/app/access-denied";
 import { InventoryPageClient } from "@/components/inventory/inventory-page-client";
 import type { HolderSummary, InventoryRecord } from "@/components/inventory/types";
 import { requirePageUser } from "~/lib/auth";
-import { fetchApi } from "~/lib/server-api";
+import { getDb } from "~/lib/db";
+import { listPublicHolders, listScopedInventory, ScopedAccessError } from "~/lib/inventory/queries";
 
 export const metadata: Metadata = { title: "Inventory" };
 export const dynamic = "force-dynamic";
@@ -28,21 +29,48 @@ export default async function InventoryPage() {
     );
   }
 
-  const [inventory, holders] = await Promise.all([
-    fetchApi<InventoryRecord[]>("/api/inventory?page=1&pageSize=100"),
-    fetchApi<HolderSummary[]>("/api/holders"),
+  const db = getDb();
+  let inventoryItems: InventoryRecord[] = [];
+  let holderItems: HolderSummary[] = [];
+  let total = 0;
+  let inventoryError: string | null = null;
+  let holdersError: string | null = null;
+
+  await Promise.all([
+    listScopedInventory(db, user, { page: 1, pageSize: 100 })
+      .then((res) => {
+        inventoryItems = res.items as InventoryRecord[];
+        total = res.meta.total;
+      })
+      .catch((err) => {
+        inventoryError =
+          err instanceof ScopedAccessError
+            ? err.message
+            : "Inventory could not be loaded.";
+      }),
+    listPublicHolders(db, user)
+      .then((res) => {
+        holderItems = res as HolderSummary[];
+      })
+      .catch((err) => {
+        holdersError =
+          err instanceof ScopedAccessError
+            ? err.message
+            : "The holder list could not be loaded.";
+      }),
   ]);
 
-  const total = inventory.ok ? Number(inventory.meta?.total ?? inventory.data.length) : 0;
-  const stale = inventory.ok ? inventory.data.filter((r) => r.freshness.stale).length : 0;
-  const updatedToday = inventory.ok
-    ? inventory.data.filter((r) => {
+  const inventoryOk = inventoryError === null;
+  const holdersOk = holdersError === null;
+  const stale = inventoryOk ? inventoryItems.filter((r) => r.freshness.stale).length : 0;
+  const updatedToday = inventoryOk
+    ? inventoryItems.filter((r) => {
         const d = new Date(r.updatedAt);
         const now = new Date();
         return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
       }).length
     : 0;
-  const activeHolders = holders.ok ? holders.data.filter((h) => h.active).length : 0;
+  const activeHolders = holdersOk ? holderItems.filter((h) => h.active).length : 0;
 
   return (
     <div>
@@ -65,20 +93,20 @@ export default async function InventoryPage() {
           </>
         }
         meta={[
-          { label: "Total records", value: inventory.ok ? String(total) : "—" },
-          { label: "Need a check", value: inventory.ok ? String(stale).padStart(2, "0") : "—" },
-          { label: "Updated today", value: inventory.ok ? String(updatedToday).padStart(2, "0") : "—" },
-          { label: "Active holders", value: holders.ok ? String(activeHolders).padStart(2, "0") : "—" },
+          { label: "Total records", value: inventoryOk ? String(total) : "—" },
+          { label: "Need a check", value: inventoryOk ? String(stale).padStart(2, "0") : "—" },
+          { label: "Updated today", value: inventoryOk ? String(updatedToday).padStart(2, "0") : "—" },
+          { label: "Active holders", value: holdersOk ? String(activeHolders).padStart(2, "0") : "—" },
         ]}
       />
 
-      {!inventory.ok || !holders.ok ? (
+      {!inventoryOk || !holdersOk ? (
         <EmptyState
           title="Inventory unavailable"
           copy={
-            !inventory.ok
-              ? `${inventory.message} No demo data is shown as a fallback.`
-              : "The holder list could not be loaded. No demo data is shown as a fallback."
+            !inventoryOk
+              ? `${inventoryError} No demo data is shown as a fallback.`
+              : `${holdersError} No demo data is shown as a fallback.`
           }
           action={
             <Link href="/inventory" className={`${btn.dark} px-3 py-1.5`}>Try again</Link>
@@ -86,9 +114,9 @@ export default async function InventoryPage() {
         />
       ) : (
         <InventoryPageClient
-          initialItems={inventory.data}
+          initialItems={inventoryItems}
           initialTotal={total}
-          holders={holders.data}
+          holders={holderItems}
           loadError={null}
           canEdit={user.role === "HOLDER"}
           canRegister={user.role === "ADMIN"}

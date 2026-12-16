@@ -97,21 +97,35 @@ export async function processImportBatch(
     return;
   }
 
-  await db.inventoryImportBatch.update({
-    where: { id: batchId },
-    data: {
-      status: "PROCESSING",
-      errorMessage: null,
-      groqModel: config.model,
-      processedRows: 0,
-    },
-  });
+  if (
+    batch.status !== "PROCESSING" ||
+    batch.groqModel !== config.model ||
+    batch.processedRows !== 0 ||
+    batch.errorMessage !== null
+  ) {
+    await db.inventoryImportBatch.update({
+      where: { id: batchId },
+      data: {
+        status: "PROCESSING",
+        errorMessage: null,
+        groqModel: config.model,
+        processedRows: 0,
+      },
+    });
+  }
 
   const rows = batch.rows;
   const chunkSize = limits.chunkSize;
+  const extractedRows: {
+    id: string;
+    rowNumber: number;
+    stored: ReturnType<typeof storedFromGroqRow>;
+    errors: string[];
+  }[] = [];
 
   for (let offset = 0; offset < rows.length; offset += chunkSize) {
     const chunk = rows.slice(offset, offset + chunkSize);
+    const isLastChunk = offset + chunk.length >= rows.length;
     const inputs: GroqInputRow[] = chunk.map((row) => ({
       rowId: row.id,
       rowNumber: row.rowNumber,
@@ -165,6 +179,12 @@ export async function processImportBatch(
       }
       const stored = storedFromGroqRow(ai, config.model);
       const result = validateExtractedRow(stored, rawRowWarnings(row.rawData));
+      extractedRows.push({
+        id: row.id,
+        rowNumber: row.rowNumber,
+        stored,
+        errors: [...result.errors],
+      });
       updates.push(
         db.inventoryImportRow.update({
           where: { id: row.id },
@@ -178,71 +198,65 @@ export async function processImportBatch(
       );
     }
 
-    await db.$transaction(updates);
-    await db.inventoryImportBatch.update({
-      where: { id: batchId },
-      data: { processedRows: Math.min(rows.length, offset + chunk.length) },
-    });
-  }
-
-  // Cross-row check: the same part and condition should not be approved twice
-  // in one batch. The database unique index remains the final guard.
-  const finished = await db.inventoryImportRow.findMany({
-    where: { batchId },
-    select: {
-      id: true,
-      rowNumber: true,
-      extractedData: true,
-      validationErrors: true,
-    },
-    orderBy: { rowNumber: "asc" },
-  });
-
-  const seen = new Map<string, number>();
-  const duplicateUpdates: Prisma.PrismaPromise<unknown>[] = [];
-  for (const row of finished) {
-    const extracted = parseStoredExtractedData(row.extractedData);
-    if (!extracted?.designation || !extracted.manufacturer || !extracted.condition) {
-      continue;
-    }
-    const key = [
-      extracted.designation.trim().replace(/\s+/g, " ").toUpperCase(),
-      extracted.manufacturer.trim().toUpperCase(),
-      extracted.condition,
-    ].join("\u001f");
-    const first = seen.get(key);
-    if (first !== undefined) {
-      const errors = parseStringArray(row.validationErrors);
-      const message = `Duplicate part in this import batch: row ${first} has the same designation, manufacturer and condition.`;
-      if (!errors.includes(message)) {
-        errors.push(message);
-        duplicateUpdates.push(
-          db.inventoryImportRow.update({
-            where: { id: row.id },
-            data: {
-              validationStatus: "INVALID",
-              validationErrors: jsonArray(errors),
-            },
-          }),
-        );
-      }
+    if (!isLastChunk) {
+      updates.push(
+        db.inventoryImportBatch.update({
+          where: { id: batchId },
+          data: { processedRows: Math.min(rows.length, offset + chunk.length) },
+        }),
+      );
+      await db.$transaction(updates);
     } else {
-      seen.set(key, row.rowNumber);
+      // Cross-row duplicate check in memory before committing the final transaction.
+      const seen = new Map<string, number>();
+      for (const row of extractedRows) {
+        const extractedRow = row.stored;
+        if (
+          !extractedRow.designation ||
+          !extractedRow.manufacturer ||
+          !extractedRow.condition
+        ) {
+          continue;
+        }
+        const key = [
+          extractedRow.designation.trim().replace(/\s+/g, " ").toUpperCase(),
+          extractedRow.manufacturer.trim().toUpperCase(),
+          extractedRow.condition,
+        ].join("\u001f");
+        const first = seen.get(key);
+        if (first !== undefined) {
+          const message = `Duplicate part in this import batch: row ${first} has the same designation, manufacturer and condition.`;
+          if (!row.errors.includes(message)) {
+            row.errors.push(message);
+            updates.push(
+              db.inventoryImportRow.update({
+                where: { id: row.id },
+                data: {
+                  validationStatus: "INVALID",
+                  validationErrors: jsonArray(row.errors),
+                },
+              }),
+            );
+          }
+        } else {
+          seen.set(key, row.rowNumber);
+        }
+      }
+
+      updates.push(
+        db.inventoryImportBatch.update({
+          where: { id: batchId },
+          data: {
+            status: "REVIEW",
+            processedRows: rows.length,
+            errorMessage: null,
+            completedAt: new Date(),
+          },
+        }),
+      );
+      await db.$transaction(updates);
     }
   }
-  if (duplicateUpdates.length > 0) {
-    await db.$transaction(duplicateUpdates);
-  }
-
-  await db.inventoryImportBatch.update({
-    where: { id: batchId },
-    data: {
-      status: "REVIEW",
-      processedRows: rows.length,
-      errorMessage: null,
-      completedAt: new Date(),
-    },
-  });
 }
 
 /**

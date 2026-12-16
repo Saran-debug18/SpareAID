@@ -15,7 +15,7 @@ import type {
  * match response.
  */
 
-const requestSelect = {
+export const matchRequestSelect = {
   id: true,
   reference: true,
   designation: true,
@@ -32,6 +32,8 @@ const requestSelect = {
   createdAt: true,
   requester: { select: { email: true } },
 } as const;
+
+const requestSelect = matchRequestSelect;
 
 const inventorySelect = {
   id: true,

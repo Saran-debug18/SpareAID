@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { requireImportHolder, importErrorResponse } from "~/lib/import/route-helpers";
 import { getImportLimits, IMPORT_MAX_MULTIPART_OVERHEAD_BYTES } from "~/lib/import/config";
 import { serializeBatchSummary } from "~/lib/import/dto";
+import { listHolderImportBatches } from "~/lib/import/queries";
 import {
   parseSpreadsheet,
   validateImportFileMeta,
@@ -41,21 +42,8 @@ export async function GET() {
     if (!guard.ok) return guard.response;
     const user = guard.user;
     const db = getDb();
-
-    const [total, batches] = await db.$transaction([
-      db.inventoryImportBatch.count({ where: { holderId: user.holderId } }),
-      db.inventoryImportBatch.findMany({
-        where: { holderId: user.holderId },
-        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-        take: 50,
-        include: { uploadedBy: uploaderSelect, rows: rowStatusSelect },
-      }),
-    ]);
-
-    return apiSuccess(
-      batches.map((batch) => serializeBatchSummary(batch, batch.rows)),
-      { meta: { total } },
-    );
+    const result = await listHolderImportBatches(db, user.holderId);
+    return apiSuccess(result.items, { meta: { total: result.total } });
   } catch (error) {
     return importErrorResponse(error);
   }

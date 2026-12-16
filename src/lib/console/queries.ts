@@ -263,7 +263,7 @@ export async function getDashboardOverview(
         orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
         take: 5,
       }),
-      listReservations(db, { actor: user, page: 1, pageSize: 5, now }),
+      listReservations(db, { actor: user, page: 1, pageSize: 5, now, skipExpiry: true }),
       db.reservation.findMany({
         where: { holderId, createdAt: { gte: windowStart } },
         select: { createdAt: true },
@@ -492,7 +492,7 @@ export async function getDashboardOverview(
       orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
       take: 5,
     }),
-    listReservations(db, { actor: user, page: 1, pageSize: 5, now }),
+    listReservations(db, { actor: user, page: 1, pageSize: 5, now, skipExpiry: true }),
     db.spareRequest.findMany({
       where: { ...reqScope, createdAt: { gte: windowStart } },
       select: { createdAt: true },
@@ -502,17 +502,27 @@ export async function getDashboardOverview(
       select: { createdAt: true },
     }),
     db.holder.count({ where: { active: true } }),
-    db.inventoryItem.findMany({
-      where: { holder: { active: true } },
-      select: {
-        confirmedQuantity: true,
-        reservedQuantity: true,
-        physicallyVerifiedQuantity: true,
-        recordedAt: true,
-        lastVerifiedAt: true,
-        updatedAt: true,
-      },
-    }),
+    db.$queryRaw<
+      {
+        totalRecords: number;
+        availableRecords: number;
+        physicallyVerifiedRecords: number;
+        staleRecords: number;
+        updatedToday: number;
+      }[]
+    >`
+      SELECT COUNT(*)::int AS "totalRecords",
+             COUNT(*) FILTER (WHERE (i."confirmedQuantity" - i."reservedQuantity") > 0)::int AS "availableRecords",
+             COUNT(*) FILTER (WHERE i."physicallyVerifiedQuantity" IS NOT NULL)::int AS "physicallyVerifiedRecords",
+             COUNT(*) FILTER (
+               WHERE i."lastVerifiedAt" IS NULL
+                  OR i."lastVerifiedAt" <= ${new Date(now.getTime() - (DEFAULT_STALE_AFTER_DAYS + 1) * 24 * 60 * 60 * 1000)}
+             )::int AS "staleRecords",
+             COUNT(*) FILTER (WHERE i."updatedAt" >= ${todayStart})::int AS "updatedToday"
+      FROM "InventoryItem" i
+      INNER JOIN "Holder" h ON h."id" = i."holderId"
+      WHERE h."active" = true
+    `,
     isEngineer
       ? Promise.resolve([])
       : db.inventoryItem.findMany({
@@ -535,21 +545,12 @@ export async function getDashboardOverview(
         }),
   ]);
 
-  let availableRecords = 0;
-  let physicallyVerifiedRecords = 0;
-  let staleNetworkRecords = 0;
-  let updatedTodayNetwork = 0;
-  for (const row of activeInventoryStats) {
-    if (row.confirmedQuantity - row.reservedQuantity > 0) availableRecords += 1;
-    if (row.physicallyVerifiedQuantity !== null) physicallyVerifiedRecords += 1;
-    const f = freshnessOf(
-      { recordedAt: row.recordedAt, lastVerifiedAt: row.lastVerifiedAt },
-      now,
-      DEFAULT_STALE_AFTER_DAYS,
-    );
-    if (f.stale) staleNetworkRecords += 1;
-    if (row.updatedAt >= todayStart) updatedTodayNetwork += 1;
-  }
+  const invStats = activeInventoryStats[0];
+  const totalActiveRecords = invStats?.totalRecords ?? 0;
+  const availableRecords = invStats?.availableRecords ?? 0;
+  const physicallyVerifiedRecords = invStats?.physicallyVerifiedRecords ?? 0;
+  const staleNetworkRecords = invStats?.staleRecords ?? 0;
+  const updatedTodayNetwork = invStats?.updatedToday ?? 0;
 
   const activeHoldCount = activeResvAgg._count.id;
   const activeHeldUnits = activeResvAgg._sum.quantity ?? 0;
@@ -564,7 +565,7 @@ export async function getDashboardOverview(
     ? {
         mode: "aggregate",
         activeHolders: activeHoldersCount,
-        totalActiveRecords: activeInventoryStats.length,
+        totalActiveRecords,
         availableRecords,
         physicallyVerifiedCount: physicallyVerifiedRecords,
       }
@@ -849,7 +850,7 @@ export async function listScopedActivity(
   const where: Prisma.AuditLogWhereInput =
     filters.length > 0 ? { AND: filters } : {};
 
-  const [total, rows] = await db.$transaction([
+  const [total, rows] = await Promise.all([
     db.auditLog.count({ where }),
     db.auditLog.findMany({
       where,

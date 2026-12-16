@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { redirect } from "next/navigation";
 import type { UserRole } from "@prisma/client";
 import {
@@ -17,14 +18,20 @@ export { ensureProfileForAuthUser, type SessionUser };
  * holder they belong to.
  */
 
-/** Return the validated session user, or null when there is no valid session. */
-export async function getSessionUser(): Promise<SessionUser | null> {
+/**
+ * Return the validated session user, or null when there is no valid session.
+ *
+ * Wrapped in React `cache()` so Server Components (AppLayout + active page)
+ * share a single Supabase Auth + database profile lookup per HTTP request
+ * without ever caching user identity across requests or accounts.
+ */
+export const getSessionUser = cache(async (): Promise<SessionUser | null> => {
   const supabase = await createSupabaseServerClient();
   const { data, error } = await supabase.auth.getUser();
   if (error || !data.user) return null;
 
   return ensureProfileForAuthUser(data.user);
-}
+});
 
 export type SessionResult =
   | { ok: true; user: SessionUser }

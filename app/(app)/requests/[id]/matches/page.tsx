@@ -1,6 +1,5 @@
 import Link from "next/link";
 import type { Metadata } from "next";
-import { headers } from "next/headers";
 import { ArrowLeft, ShieldCheck } from "lucide-react";
 import { PageHead } from "@/components/app/page-head";
 import { Panel } from "@/components/app/panel";
@@ -10,6 +9,14 @@ import { MatchBrowser } from "@/components/matching/match-browser";
 import { RejectedCandidates } from "@/components/matching/rejected-candidates";
 import { tierMeta, tierOrder } from "@/components/matching/tier-meta";
 import type { MatchesDto } from "@/src/lib/matching-service/dto";
+import { requirePageUser } from "~/lib/auth";
+import { getDb } from "~/lib/db";
+import { getAuthorizedMatches } from "~/lib/matching-service/authorized";
+import {
+  MatchRequestNotFoundError,
+  MatchServiceInputError,
+} from "~/lib/matching-service/service";
+import { requestIdParamsSchema } from "~/lib/validation/match";
 
 type PageProps = { params: Promise<{ id: string }> };
 
@@ -28,44 +35,36 @@ type LoadResult =
  * page shows the error. It never falls back to demo data.
  */
 async function loadMatches(requestId: string): Promise<LoadResult> {
-  const headerList = await headers();
-  const host = headerList.get("x-forwarded-host") ?? headerList.get("host");
-  const protocol = headerList.get("x-forwarded-proto") ?? "http";
-  const cookie = headerList.get("cookie");
-
-  if (!host) {
+  const user = await requirePageUser(`/requests/${encodeURIComponent(requestId)}/matches`);
+  const parsed = requestIdParamsSchema.safeParse({ id: requestId });
+  if (!parsed.success) {
     return {
       ok: false,
-      status: 500,
-      code: "INTERNAL_ERROR",
-      message: "The server could not determine its own address.",
+      status: 422,
+      code: "VALIDATION_ERROR",
+      message: "The request id is invalid.",
     };
   }
 
-  const url = `${protocol}://${host}/api/requests/${encodeURIComponent(requestId)}/matches`;
-
   try {
-    const response = await fetch(url, {
-      cache: "no-store",
-      headers: {
-        accept: "application/json",
-        ...(cookie ? { cookie } : {}),
-      },
-    });
-    const body = await response.json().catch(() => null);
-
-    if (!response.ok || !body || body.data === null) {
+    return await getAuthorizedMatches(getDb(), user, parsed.data.id);
+  } catch (error) {
+    if (error instanceof MatchRequestNotFoundError) {
       return {
         ok: false,
-        status: response.status,
-        code: body?.error?.code ?? "INTERNAL_ERROR",
-        message:
-          body?.error?.message ?? "The matching API returned an error response.",
+        status: 404,
+        code: "NOT_FOUND",
+        message: "No spare request exists with this id.",
       };
     }
-
-    return { ok: true, data: body.data as MatchesDto };
-  } catch {
+    if (error instanceof MatchServiceInputError) {
+      return {
+        ok: false,
+        status: 422,
+        code: "VALIDATION_ERROR",
+        message: error.message,
+      };
+    }
     return {
       ok: false,
       status: 503,

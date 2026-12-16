@@ -1,7 +1,8 @@
-import { requireSession } from "~/lib/auth";
+import { requireSession, type SessionUser } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { handleRouteError } from "~/lib/route-error";
+import { getAuthorizedMatches } from "~/lib/matching-service/authorized";
 import { createMatchService, MatchRequestNotFoundError, MatchServiceInputError } from "~/lib/matching-service/service";
 import { createPrismaMatchRepository } from "~/lib/matching-service/prisma-repository";
 import { expireOverdueReservations } from "~/lib/reservations/service";
@@ -67,11 +68,7 @@ type RequestAccess =
   | { ok: true }
   | { ok: false; response: ReturnType<typeof apiFailure> };
 
-async function authorizeRequest(requestId: string): Promise<RequestAccess> {
-  const auth = await requireSession();
-  if (!auth.ok) return { ok: false, response: auth.response };
-  const user = auth.user;
-
+async function authorizeRequest(user: SessionUser, requestId: string): Promise<RequestAccess> {
   if (user.role !== "ENGINEER" && user.role !== "ADMIN") {
     return {
       ok: false,
@@ -120,16 +117,17 @@ export async function GET(request: Request, context: RouteContext) {
     const query = matchQuerySchema.safeParse(Object.fromEntries(url.searchParams));
     if (!query.success) return validationFailure(query.error);
 
-    const access = await authorizeRequest(params.data.id);
-    if (!access.ok) return access.response;
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
 
     const db = getDb();
-    await expireOverdueReservations(db);
-    const service = createMatchService(createPrismaMatchRepository(db), {
+    const outcome = await getAuthorizedMatches(db, auth.user, params.data.id, {
       staleAfterDays: query.data.staleAfterDays,
     });
-
-    const data = await service.getMatches(params.data.id);
+    if (!outcome.ok) {
+      return apiFailure(outcome.status, outcome.code, outcome.message);
+    }
+    const data = outcome.data;
 
     return apiSuccess(data, {
       meta: {
@@ -155,7 +153,7 @@ export async function POST(request: Request, context: RouteContext) {
     if (!auth.ok) return auth.response;
     const user = auth.user;
 
-    const access = await authorizeRequest(params.data.id);
+    const access = await authorizeRequest(user, params.data.id);
     if (!access.ok) return access.response;
 
     const json = await readJsonBody(request);

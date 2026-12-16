@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Pencil, Plus, Search, TriangleAlert } from "lucide-react";
 import { btn } from "@/components/app/button-styles";
@@ -70,6 +70,7 @@ export function InventoryBrowser({
   const [editing, setEditing] = useState<InventoryRecord | null>(null);
   const [creating, setCreating] = useState(false);
   const [savedNote, setSavedNote] = useState<string | null>(null);
+  const didMountRef = useRef(false);
 
   const filtersActive = query.trim() !== "" || holderId !== "all" || condition !== "all" || needsCheck;
 
@@ -100,6 +101,11 @@ export function InventoryBrowser({
   }, [query, holderId, condition, needsCheck]);
 
   useEffect(() => {
+    // SSR already supplied initialItems with default filters; avoid a duplicate mount fetch.
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
     const timer = setTimeout(() => void load(), 250);
     return () => clearTimeout(timer);
   }, [load]);

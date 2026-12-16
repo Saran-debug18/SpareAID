@@ -346,37 +346,30 @@ async function refreshSpareRequestStatusTx(
   tx: Prisma.TransactionClient,
   requestId: string,
 ): Promise<void> {
-  const req = await tx.spareRequest.findUnique({
-    where: { id: requestId },
-    select: { id: true, status: true, quantity: true },
-  });
-  if (!req) return;
-  if (req.status === "CANCELLED" || req.status === "CLOSED") return;
-
-  const [activeCount, completedAggregate] = await Promise.all([
-    tx.reservation.count({ where: { requestId, status: "ACTIVE" } }),
-    tx.reservation.aggregate({
-      where: { requestId, status: "COMPLETED" },
-      _sum: { quantity: true },
-    }),
-  ]);
-  const completedQty = completedAggregate._sum.quantity ?? 0;
-
-  let nextStatus = req.status;
-  if (completedQty >= req.quantity && activeCount === 0) {
-    nextStatus = "FULFILLED";
-  } else if (activeCount > 0) {
-    nextStatus = "RESERVED";
-  } else if (req.status === "RESERVED") {
-    nextStatus = completedQty > 0 ? "RESERVED" : "SOURCING";
-  }
-
-  if (nextStatus !== req.status) {
-    await tx.spareRequest.update({
-      where: { id: req.id },
-      data: { status: nextStatus },
-    });
-  }
+  await tx.$executeRaw`
+    UPDATE "SpareRequest" sr
+    SET "status" = CASE
+      WHEN agg."completedQty" >= sr."quantity" AND agg."activeCount" = 0
+        THEN 'FULFILLED'::"RequestStatus"
+      WHEN agg."activeCount" > 0
+        THEN 'RESERVED'::"RequestStatus"
+      WHEN sr."status" = 'RESERVED'::"RequestStatus"
+        THEN CASE
+          WHEN agg."completedQty" > 0 THEN 'RESERVED'::"RequestStatus"
+          ELSE 'SOURCING'::"RequestStatus"
+        END
+      ELSE sr."status"
+    END,
+        "updatedAt" = NOW()
+    FROM (
+      SELECT COUNT(*) FILTER (WHERE "status" = 'ACTIVE'::"ReservationStatus")::int AS "activeCount",
+             COALESCE(SUM("quantity") FILTER (WHERE "status" = 'COMPLETED'::"ReservationStatus"), 0)::int AS "completedQty"
+      FROM "Reservation"
+      WHERE "requestId" = ${requestId}
+    ) agg
+    WHERE sr."id" = ${requestId}
+      AND sr."status" NOT IN ('CANCELLED'::"RequestStatus", 'CLOSED'::"RequestStatus")
+  `;
 }
 
 /**
@@ -586,22 +579,6 @@ export async function createReservation(
 
   try {
     const result = await db.$transaction(async (tx) => {
-      if (idempotencyKey) {
-        const prior = await tx.reservation.findUnique({
-          where: {
-            engineerId_idempotencyKey: {
-              engineerId: actor.id,
-              idempotencyKey,
-            },
-          },
-          include: reservationInclude,
-        });
-        if (prior) {
-          assertIdempotencyPayloadMatch(prior, input);
-          return { row: prior, deduplicated: true };
-        }
-      }
-
       const lockedItem = await lockInventoryItemTx(tx, input.inventoryItemId);
       if (!lockedItem) {
         throw new ReservationServiceError(
@@ -611,8 +588,7 @@ export async function createReservation(
         );
       }
 
-      // Re-check idempotency after acquiring the item lock so two simultaneous
-      // duplicate submissions cannot allocate stock twice.
+      // Check idempotency under the item lock so simultaneous duplicates never allocate stock twice.
       if (idempotencyKey) {
         const priorAfterLock = await tx.reservation.findUnique({
           where: {
@@ -630,8 +606,11 @@ export async function createReservation(
       }
 
       // Expire overdue ACTIVE reservations on this locked item BEFORE checking
-      // available stock so expired holds never block legitimate reservations.
-      const expiry = await expireOverdueReservationsForItemTx(tx, lockedItem.id, now);
+      // available stock. Only needed when reservedQuantity > 0.
+      const expiry =
+        lockedItem.reservedQuantity > 0
+          ? await expireOverdueReservationsForItemTx(tx, lockedItem.id, now)
+          : { expiredCount: 0, releasedQuantity: 0 };
 
       const freshItem =
         expiry.releasedQuantity > 0
@@ -715,27 +694,6 @@ export async function createReservation(
         );
       }
 
-      const ackRow = await tx.auditLog.findFirst({
-        where: {
-          action: "request.matches.acknowledged",
-          entityId: request.id,
-        },
-        orderBy: { createdAt: "desc" },
-        select: { createdAt: true, metadata: true },
-      });
-      const ackMeta = (ackRow?.metadata ?? {}) as Record<string, unknown>;
-      const engineerAcknowledgement: EngineerAcknowledgement | null =
-        ackRow &&
-        typeof ackMeta.acknowledgedBy === "string" &&
-        ackMeta.acknowledgedBy.length > 0
-          ? {
-              acknowledged: true,
-              acknowledgedBy: ackMeta.acknowledgedBy,
-              acknowledgedAt: ackRow.createdAt.toISOString(),
-              ...(typeof ackMeta.note === "string" ? { note: ackMeta.note } : {}),
-            }
-          : null;
-
       const inventoryRow = {
         id: freshItem.id,
         holderId: freshItem.holderId,
@@ -764,14 +722,43 @@ export async function createReservation(
         },
       };
 
-      const matchResult = matchRequest(
-        toRequestPart(request),
-        [toInventoryPart(inventoryRow)],
-        {
-          crossReferences: [],
-          engineerAcknowledgement,
-        },
-      );
+      const requestPart = toRequestPart(request);
+      const inventoryPart = toInventoryPart(inventoryRow);
+      let matchResult = matchRequest(requestPart, [inventoryPart], {
+        crossReferences: [],
+        engineerAcknowledgement: null,
+      });
+
+      // Only query audit log for T3 acknowledgement when the candidate actually
+      // falls in T3 pendingAcknowledgement, avoiding an unnecessary DB round-trip on T1.
+      if (matchResult.pendingAcknowledgement.some((c) => c.id === freshItem.id)) {
+        const ackRow = await tx.auditLog.findFirst({
+          where: {
+            action: "request.matches.acknowledged",
+            entityId: request.id,
+          },
+          orderBy: { createdAt: "desc" },
+          select: { createdAt: true, metadata: true },
+        });
+        const ackMeta = (ackRow?.metadata ?? {}) as Record<string, unknown>;
+        const engineerAcknowledgement: EngineerAcknowledgement | null =
+          ackRow &&
+          typeof ackMeta.acknowledgedBy === "string" &&
+          ackMeta.acknowledgedBy.length > 0
+            ? {
+                acknowledged: true,
+                acknowledgedBy: ackMeta.acknowledgedBy,
+                acknowledgedAt: ackRow.createdAt.toISOString(),
+                ...(typeof ackMeta.note === "string" ? { note: ackMeta.note } : {}),
+              }
+            : null;
+        if (engineerAcknowledgement) {
+          matchResult = matchRequest(requestPart, [inventoryPart], {
+            crossReferences: [],
+            engineerAcknowledgement,
+          });
+        }
+      }
 
       if (matchResult.pendingAcknowledgement.some((c) => c.id === freshItem.id)) {
         throw new ReservationServiceError(
@@ -1361,12 +1348,14 @@ export async function listReservations(
     holderId?: string;
     engineerId?: string;
     now?: Date;
+    skipExpiry?: boolean;
   },
 ) {
   const { actor } = params;
   const now = params.now ?? new Date();
   const page = params.page ?? 1;
   const pageSize = params.pageSize ?? 25;
+  const skipExpiry = params.skipExpiry === true;
 
   const filters: Prisma.ReservationWhereInput[] = [];
 
@@ -1379,7 +1368,9 @@ export async function listReservations(
       );
     }
     filters.push({ engineerId: actor.id });
-    await expireOverdueReservations(db, { engineerId: actor.id }, now);
+    if (!skipExpiry) {
+      await expireOverdueReservations(db, { engineerId: actor.id }, now);
+    }
   } else if (actor.role === "HOLDER") {
     if (!actor.holderId) {
       throw new ReservationServiceError(
@@ -1403,18 +1394,22 @@ export async function listReservations(
       );
     }
     filters.push({ holderId: actor.holderId });
-    await expireOverdueReservations(db, { holderId: actor.holderId }, now);
+    if (!skipExpiry) {
+      await expireOverdueReservations(db, { holderId: actor.holderId }, now);
+    }
   } else if (actor.role === "ADMIN" || actor.role === "COORDINATOR") {
     if (params.holderId) filters.push({ holderId: params.holderId });
     if (params.engineerId) filters.push({ engineerId: params.engineerId });
-    await expireOverdueReservations(
-      db,
-      {
-        ...(params.holderId ? { holderId: params.holderId } : {}),
-        ...(params.engineerId ? { engineerId: params.engineerId } : {}),
-      },
-      now,
-    );
+    if (!skipExpiry) {
+      await expireOverdueReservations(
+        db,
+        {
+          ...(params.holderId ? { holderId: params.holderId } : {}),
+          ...(params.engineerId ? { engineerId: params.engineerId } : {}),
+        },
+        now,
+      );
+    }
   } else {
     throw new ReservationServiceError(
       403,
@@ -1432,7 +1427,7 @@ export async function listReservations(
   const where: Prisma.ReservationWhereInput =
     filters.length > 0 ? { AND: filters } : {};
 
-  const [total, rows] = await db.$transaction([
+  const [total, rows] = await Promise.all([
     db.reservation.count({ where }),
     db.reservation.findMany({
       where,

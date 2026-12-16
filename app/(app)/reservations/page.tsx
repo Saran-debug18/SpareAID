@@ -7,7 +7,8 @@ import { DemoNote } from "@/components/app/empty-state";
 import { ReservationsView } from "@/components/reservations/reservations-view";
 import type { ReservationRecord } from "@/components/reservations/types";
 import { requirePageUser } from "~/lib/auth";
-import { fetchApi } from "~/lib/server-api";
+import { getDb } from "~/lib/db";
+import { listReservations, ReservationServiceError } from "~/lib/reservations/service";
 
 export const metadata: Metadata = {
   title: "Reservations",
@@ -17,10 +18,21 @@ export const dynamic = "force-dynamic";
 
 export default async function ReservationsPage() {
   const user = await requirePageUser("/reservations");
-  const result = await fetchApi<ReservationRecord[]>(
-    "/api/reservations?page=1&pageSize=100",
-  );
-  const rows = result.ok ? result.data : [];
+  let rows: ReservationRecord[] = [];
+  let loadError: string | null = null;
+  try {
+    const result = await listReservations(getDb(), {
+      actor: user,
+      page: 1,
+      pageSize: 100,
+    });
+    rows = result.items;
+  } catch (error) {
+    loadError =
+      error instanceof ReservationServiceError
+        ? error.message
+        : "Reservations could not be loaded.";
+  }
 
   const activeCount = rows.filter((r) => r.status === "ACTIVE").length;
   const completedCount = rows.filter((r) => r.status === "COMPLETED").length;
@@ -51,10 +63,10 @@ export default async function ReservationsPage() {
           )
         }
         meta={[
-          { label: "Active holds", value: result.ok ? String(activeCount).padStart(2, "0") : "—" },
-          { label: "Completed", value: result.ok ? String(completedCount).padStart(2, "0") : "—" },
-          { label: "Expired", value: result.ok ? String(expiredCount).padStart(2, "0") : "—" },
-          { label: "Cancelled", value: result.ok ? String(cancelledCount).padStart(2, "0") : "—" },
+          { label: "Active holds", value: loadError ? "—" : String(activeCount).padStart(2, "0") },
+          { label: "Completed", value: loadError ? "—" : String(completedCount).padStart(2, "0") },
+          { label: "Expired", value: loadError ? "—" : String(expiredCount).padStart(2, "0") },
+          { label: "Cancelled", value: loadError ? "—" : String(cancelledCount).padStart(2, "0") },
         ]}
       />
 
@@ -67,7 +79,7 @@ export default async function ReservationsPage() {
       <ReservationsView
         initialReservations={rows}
         userRole={user.role}
-        loadError={result.ok ? null : result.message}
+        loadError={loadError}
       />
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-charcoal/15 pt-4">

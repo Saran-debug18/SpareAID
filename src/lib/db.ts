@@ -19,11 +19,31 @@ const globalForPrisma = globalThis as unknown as {
   spareaidPrisma?: PrismaClient;
 };
 
+function resolveRuntimeDatabaseUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const isPgBouncer = parsed.searchParams.get("pgbouncer") === "true";
+    const currentLimit = parsed.searchParams.get("connection_limit");
+    if (isPgBouncer && (!currentLimit || currentLimit === "1")) {
+      const requested = Number(process.env.PRISMA_CONNECTION_LIMIT ?? 10);
+      const limit =
+        Number.isFinite(requested) && requested >= 2 && requested <= 25
+          ? Math.floor(requested)
+          : 10;
+      parsed.searchParams.set("connection_limit", String(limit));
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
 function createClient(): PrismaClient {
   const env = getEnv();
 
   return new PrismaClient({
-    datasourceUrl: env.DATABASE_URL,
+    datasourceUrl: resolveRuntimeDatabaseUrl(env.DATABASE_URL),
     log: env.NODE_ENV === "development" ? ["warn", "error"] : ["error"],
   });
 }

@@ -7,7 +7,9 @@ import { DemoNote, EmptyState } from "@/components/app/empty-state";
 import { AccessDenied } from "@/components/app/access-denied";
 import { RequestsBrowser } from "@/components/requests/requests-browser";
 import { requirePageUser } from "~/lib/auth";
-import { fetchApi } from "~/lib/server-api";
+import { getDb } from "~/lib/db";
+import { ScopedAccessError } from "~/lib/inventory/queries";
+import { listScopedRequests } from "~/lib/requests/queries";
 
 export const metadata: Metadata = { title: "My requests" };
 export const dynamic = "force-dynamic";
@@ -44,9 +46,24 @@ export default async function RequestsPage() {
     );
   }
 
-  const result = await fetchApi<RequestRow[]>("/api/requests?page=1&pageSize=100");
-  const rows = result.ok ? result.data : [];
-  const total = result.ok ? Number(result.meta?.total ?? rows.length) : 0;
+  let rows: RequestRow[] = [];
+  let total = 0;
+  let loadError: string | null = null;
+  try {
+    const result = await listScopedRequests(getDb(), user, {
+      page: 1,
+      pageSize: 100,
+    });
+    rows = result.items;
+    total = result.meta.total;
+  } catch (err) {
+    loadError =
+      err instanceof ScopedAccessError
+        ? err.message
+        : "The spare requests could not be loaded.";
+  }
+
+  const ok = loadError === null;
   const lineStopped = rows.filter((r) => r.urgency === "LINE_STOPPED").length;
 
   return (
@@ -66,17 +83,17 @@ export default async function RequestsPage() {
           </Link>
         }
         meta={[
-          { label: "Total requests", value: result.ok ? String(total).padStart(2, "0") : "—" },
-          { label: "Line stopped", value: result.ok ? String(lineStopped).padStart(2, "0") : "—" },
-          { label: "Shown here", value: result.ok ? String(rows.length).padStart(2, "0") : "—" },
+          { label: "Total requests", value: ok ? String(total).padStart(2, "0") : "—" },
+          { label: "Line stopped", value: ok ? String(lineStopped).padStart(2, "0") : "—" },
+          { label: "Shown here", value: ok ? String(rows.length).padStart(2, "0") : "—" },
           { label: "Rule set", value: "MA-1.2" },
         ]}
       />
 
-      {!result.ok ? (
+      {!ok ? (
         <EmptyState
           title="Requests unavailable"
-          copy={`${result.message} No demo data is shown as a fallback.`}
+          copy={`${loadError} No demo data is shown as a fallback.`}
           action={<Link href="/requests" className={`${btn.dark} px-3 py-1.5`}>Try again</Link>}
         />
       ) : (

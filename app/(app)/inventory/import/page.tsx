@@ -6,8 +6,9 @@ import { EmptyState } from "@/components/app/empty-state";
 import { AccessDenied } from "@/components/app/access-denied";
 import { InventoryImportWorkspace } from "@/components/inventory/inventory-import-workspace";
 import type { ImportBatchSummaryDto } from "~/lib/import/dto";
+import { listHolderImportBatches } from "~/lib/import/queries";
 import { requirePageUser } from "~/lib/auth";
-import { fetchApi } from "~/lib/server-api";
+import { getDb } from "~/lib/db";
 
 export const metadata: Metadata = { title: "Import inventory" };
 export const dynamic = "force-dynamic";
@@ -41,7 +42,14 @@ export default async function InventoryImportPage() {
     );
   }
 
-  const history = await fetchApi<ImportBatchSummaryDto[]>("/api/inventory/imports");
+  let initialBatches: ImportBatchSummaryDto[] = [];
+  let initialError: string | null = null;
+  try {
+    const history = await listHolderImportBatches(getDb(), user.holderId);
+    initialBatches = history.items;
+  } catch {
+    initialError = "The import history could not be loaded.";
+  }
 
   return (
     <div>
@@ -67,11 +75,11 @@ export default async function InventoryImportPage() {
         ]}
       />
 
-      {!history.ok ? (
+      {initialError ? (
         <div className="mb-4">
           <EmptyState
             title="Import history unavailable"
-            copy={`${history.message} You can still try an upload below; nothing is shown as demo data.`}
+            copy={`${initialError} You can still try an upload below; nothing is shown as demo data.`}
             action={
               <Link href="/inventory/import" className={`${btn.dark} px-3 py-1.5`}>
                 Try again
@@ -82,8 +90,8 @@ export default async function InventoryImportPage() {
       ) : null}
 
       <InventoryImportWorkspace
-        initialBatches={history.ok ? history.data : []}
-        initialError={history.ok ? null : history.message}
+        initialBatches={initialBatches}
+        initialError={initialError}
       />
     </div>
   );

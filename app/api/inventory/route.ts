@@ -1,9 +1,8 @@
-import { Prisma } from "@prisma/client";
 import { forbidden, requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
-import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
-import { expireOverdueReservations } from "~/lib/reservations/service";
+import { toInventoryResponse } from "~/lib/inventory-shared";
+import { listScopedInventory, ScopedAccessError } from "~/lib/inventory/queries";
 import {
   createInventoryItem,
   InventoryDuplicateError,
@@ -62,101 +61,17 @@ export async function GET(request: Request) {
 
     if (!parsed.success) return validationFailure(parsed.error);
 
-    const {
-      page,
-      pageSize,
-      holderId,
-      holderCode,
-      designation,
-      search,
-      condition,
-      needsCheck,
-      staleAfterDays,
-    } = parsed.data;
-
-    const filters: Prisma.InventoryItemWhereInput[] = [];
-
-    if (user.role === "HOLDER") {
-      if (!user.holderId || !user.holder) {
-        return apiFailure(
-          403,
-          "FORBIDDEN",
-          "This holder account has no holder linked. Ask an administrator to link it.",
-        );
-      }
-      if (holderId && holderId !== user.holderId) {
-        return forbidden("A holder can only read its own inventory.");
-      }
-      if (
-        holderCode &&
-        holderCode.toUpperCase() !== user.holder.code.toUpperCase()
-      ) {
-        return forbidden("A holder can only read its own inventory.");
-      }
-      filters.push({ holderId: user.holderId });
-    } else {
-      if (holderId) filters.push({ holderId });
-      if (holderCode) filters.push({ holder: { code: holderCode } });
-    }
-
-    if (condition) filters.push({ condition });
-    if (designation) {
-      filters.push({
-        designation: { contains: designation, mode: "insensitive" },
-      });
-    }
-    if (search) {
-      filters.push({
-        OR: [
-          { designation: { contains: search, mode: "insensitive" } },
-          { manufacturer: { contains: search, mode: "insensitive" } },
-          { manufacturerPartNumber: { contains: search, mode: "insensitive" } },
-          { holder: { code: { contains: search, mode: "insensitive" } } },
-        ],
-      });
-    }
-    if (needsCheck === "true") {
-      const cutoff = new Date(Date.now() - staleAfterDays * 24 * 60 * 60 * 1000);
-      filters.push({
-        OR: [{ lastVerifiedAt: null }, { lastVerifiedAt: { lt: cutoff } }],
-      });
-    }
-
-    const where: Prisma.InventoryItemWhereInput =
-      filters.length > 0 ? { AND: filters } : {};
-
     const db = getDb();
-    await expireOverdueReservations(
-      db,
-      user.role === "HOLDER" && user.holderId
-        ? { holderId: user.holderId }
-        : {},
-    );
-    const [total, items] = await db.$transaction([
-      db.inventoryItem.count({ where }),
-      db.inventoryItem.findMany({
-        where,
-        select: inventorySelect,
-        orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
-    ]);
-
-    const now = new Date();
-    return apiSuccess(
-      items.map((item) => toInventoryResponse(item, staleAfterDays, now)),
-      {
-        meta: {
-          page,
-          pageSize,
-          total,
-          totalPages: Math.max(1, Math.ceil(total / pageSize)),
-          staleAfterDays,
-        },
-      },
-    );
+    const result = await listScopedInventory(db, user, parsed.data);
+    return apiSuccess(result.items, { meta: result.meta });
   } catch (error) {
+    if (error instanceof ScopedAccessError) {
+      return apiFailure(
+        error.status,
+        error.code as "FORBIDDEN",
+        error.message,
+      );
+    }
     return handleRouteError(error);
   }
 }

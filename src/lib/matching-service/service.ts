@@ -69,7 +69,10 @@ export type MatchServiceOptions = {
 };
 
 export type MatchService = {
-  getMatches(requestId: string): Promise<MatchesDto>;
+  getMatches(
+    requestId: string,
+    prefetched?: { request?: RequestRow },
+  ): Promise<MatchesDto>;
   acknowledgeMatches(
     requestId: string,
     input: {
@@ -107,16 +110,22 @@ export function createMatchService(
   async function run(
     requestId: string,
     acknowledgement: ReturnType<typeof acknowledgeByRequest> | null,
+    prefetchedRequest?: RequestRow | null,
   ): Promise<MatchesDto> {
-    const request = await repository.findRequest(requestId);
+    const now = clock();
+    const request =
+      prefetchedRequest !== undefined
+        ? prefetchedRequest
+        : await repository.findRequest(requestId);
     if (!request) throw new MatchRequestNotFoundError(requestId);
 
-    const now = clock();
-    const rows = await repository.listInventoryForMatching(candidateLimit);
-    const inactiveCount = await repository.countInactiveHolderInventory();
-    const verificationRows = repository.listVerificationsForRequest
-      ? await repository.listVerificationsForRequest(requestId)
-      : [];
+    const [rows, inactiveCount, verificationRows] = await Promise.all([
+      repository.listInventoryForMatching(candidateLimit),
+      repository.countInactiveHolderInventory(),
+      repository.listVerificationsForRequest
+        ? repository.listVerificationsForRequest(requestId)
+        : Promise.resolve([]),
+    ]);
     // The repository lists newest first, so the first entry per item is latest.
     const latestVerificationByItem = new Map<string, VerificationSummaryRow>();
     for (const verification of verificationRows) {
@@ -241,8 +250,17 @@ export function createMatchService(
   }
 
   return {
-    async getMatches(requestId: string) {
-      const stored = await repository.findAcknowledgement(requestId);
+    async getMatches(
+      requestId: string,
+      prefetched?: { request?: RequestRow },
+    ) {
+      const [stored, request] = await Promise.all([
+        repository.findAcknowledgement(requestId),
+        prefetched?.request
+          ? Promise.resolve(prefetched.request)
+          : repository.findRequest(requestId),
+      ]);
+      if (!request) throw new MatchRequestNotFoundError(requestId);
       return run(
         requestId,
         stored
@@ -253,6 +271,7 @@ export function createMatchService(
               ...(stored.note ? { note: stored.note } : {}),
             }
           : null,
+        request,
       );
     },
 
@@ -276,7 +295,7 @@ export function createMatchService(
         input.note,
         at,
       );
-      const dto = await run(requestId, acknowledgement);
+      const dto = await run(requestId, acknowledgement, request);
 
       const acknowledged = dto.tiers.matches.filter(
         (candidate) => candidate.tier === "T3",

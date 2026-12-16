@@ -325,6 +325,8 @@ model VerificationRequest {
   @@unique([requestId, holderId])
   @@index([status, expiresAt])
   @@index([holderId, createdAt])
+  @@index([holderId, requestedAt])
+  @@index([requestId, requestedAt])
   @@index([inventoryItemId])
   @@index([status, conversationStep])
 }
@@ -534,5 +536,6 @@ model AuditLog {
 
   @@index([entityType, entityId, createdAt])
   @@index([actorId, createdAt])
+  @@index([action, createdAt])
   @@index([createdAt])
 }

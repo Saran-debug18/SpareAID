@@ -77,8 +77,15 @@ export function AppTopbar({
   const [searchRequests, setSearchRequests] = useState<SearchRequestRow[]>([]);
   const [searchReservations, setSearchReservations] = useState<SearchReservationRow[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
+  const activityCacheRef = useRef<{ key: string; fetchedAt: number } | null>(null);
+  const searchCacheRef = useRef<{ key: string; fetchedAt: number } | null>(null);
 
-  const loadRecentActivity = useCallback(async () => {
+  const loadRecentActivity = useCallback(async (force = false) => {
+    const cacheKey = `${user.email}:${user.role}`;
+    const cached = activityCacheRef.current;
+    if (!force && cached && cached.key === cacheKey && Date.now() - cached.fetchedAt < 15_000) {
+      return;
+    }
     try {
       const response = await fetch("/api/activity?page=1&pageSize=5", {
         cache: "no-store",
@@ -87,15 +94,21 @@ export function AppTopbar({
       const body = await response.json().catch(() => null);
       if (response.ok && Array.isArray(body?.data)) {
         setActivityItems(body.data as ActivityItemDto[]);
+        activityCacheRef.current = { key: cacheKey, fetchedAt: Date.now() };
       }
     } catch {
       /* ignore transient topbar refresh errors */
     } finally {
       setActivityLoaded(true);
     }
-  }, []);
+  }, [user.email, user.role]);
 
   const loadSearchEntities = useCallback(async () => {
+    const cacheKey = `${user.email}:${user.role}`;
+    const cached = searchCacheRef.current;
+    if (cached && cached.key === cacheKey && Date.now() - cached.fetchedAt < 15_000) {
+      return;
+    }
     try {
       if (user.role === "HOLDER") {
         const response = await fetch("/api/reservations?page=1&pageSize=12", {
@@ -105,6 +118,7 @@ export function AppTopbar({
         const body = await response.json().catch(() => null);
         if (response.ok && Array.isArray(body?.data)) {
           setSearchReservations(body.data as SearchReservationRow[]);
+          searchCacheRef.current = { key: cacheKey, fetchedAt: Date.now() };
         }
       } else if (user.role === "ENGINEER" || user.role === "ADMIN") {
         const response = await fetch("/api/requests?page=1&pageSize=12", {
@@ -114,12 +128,13 @@ export function AppTopbar({
         const body = await response.json().catch(() => null);
         if (response.ok && Array.isArray(body?.data)) {
           setSearchRequests(body.data as SearchRequestRow[]);
+          searchCacheRef.current = { key: cacheKey, fetchedAt: Date.now() };
         }
       }
     } catch {
       /* ignore transient search fetch errors */
     }
-  }, [user.role]);
+  }, [user.email, user.role]);
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -131,10 +146,6 @@ export function AppTopbar({
       router.refresh();
     }
   }
-
-  useEffect(() => {
-    void loadRecentActivity();
-  }, [loadRecentActivity]);
 
   useEffect(() => {
     if (menu === "notifications") {
