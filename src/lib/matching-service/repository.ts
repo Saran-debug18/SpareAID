@@ -56,6 +56,25 @@ export type InventoryRow = {
   };
 };
 
+export type VerificationSummaryRow = {
+  id: string;
+  reference: string;
+  holderId: string;
+  inventoryItemId: string | null;
+  status: string;
+  requestedQuantity: number;
+  confirmedDesignation: string | null;
+  confirmedQuantity: number | null;
+  confirmedCondition: string | null;
+  responseNote: string | null;
+  responseSource: string | null;
+  requestedAt: Date;
+  respondedAt: Date | null;
+  expiresAt: Date;
+  notificationStatus: string;
+  notificationAttempts: number;
+};
+
 export type StoredAcknowledgement = {
   acknowledgedBy: string;
   note: string | null;
@@ -89,6 +108,13 @@ export interface MatchRepository {
    * uses it so an accepted T3 stays accepted after a reload.
    */
   findAcknowledgement(requestId: string): Promise<StoredAcknowledgement | null>;
+  /**
+   * Verification requests for this request. Optional so older in-memory test
+   * repositories keep working; the Prisma repository provides it.
+   */
+  listVerificationsForRequest?(
+    requestId: string,
+  ): Promise<VerificationSummaryRow[]>;
 }
 
 /** Evidence hook. Empty by default: this repository holds no cross-reference records. */

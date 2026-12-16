@@ -83,6 +83,28 @@ export type FreshnessDto = {
   basis: "last physical check" | "recorded quantity only";
 };
 
+export type CandidateVerificationDto = {
+  id: string;
+  reference: string;
+  /** Effective status: a pending request past expiresAt is TIMED_OUT. */
+  status: string;
+  requestedQuantity: number;
+  confirmedDesignation: string | null;
+  confirmedQuantity: number | null;
+  confirmedCondition: string | null;
+  note: string | null;
+  source: string | null;
+  requestedAt: string;
+  respondedAt: string | null;
+  expiresAt: string;
+  /** True only for a pending request whose answer window has ended. */
+  expired: boolean;
+  /** True only for a recent, holder-reported confirmation. */
+  fresh: boolean;
+  deliveryStatus: string;
+  deliveryAttempts: number;
+};
+
 export type CandidateDto = {
   inventoryItemId: string;
   holder: HolderSummaryDto;
@@ -103,6 +125,7 @@ export type CandidateDto = {
   acknowledgement: EngineerAcknowledgement | null;
   availability: AvailabilityDto;
   freshness: FreshnessDto;
+  verification: CandidateVerificationDto | null;
 };
 
 export type MatchesDto = {

@@ -1,7 +1,7 @@
 // SpareAid database schema.
 //
-// Scope: storage foundation for accounts, inventory, requests and the
-// spreadsheet import review workflow. Telegram and reservations are not
+// Scope: storage foundation for accounts, inventory, requests, the spreadsheet
+// import review workflow and Telegram stock verification. Reservations are not
 // implemented in this schema or in the API routes yet.
 //
 // Marketplace evidence for cross-references is intentionally absent. Do not add
@@ -55,11 +55,47 @@ enum RequestStatus {
 enum VerificationStatus {
   PENDING
   CONFIRMED
+  PARTIALLY_AVAILABLE
   UNAVAILABLE
   NEEDS_CLARIFICATION
   REJECTED
   TIMED_OUT
   CANCELLED
+}
+
+// Condition reported by a holder during a physical verification.
+enum VerificationCondition {
+  NEW
+  USED
+  REFURBISHED
+  DAMAGED
+  UNKNOWN
+}
+
+enum VerificationResponseOutcome {
+  CONFIRMED
+  PARTIALLY_AVAILABLE
+  UNAVAILABLE
+  NEEDS_CLARIFICATION
+}
+
+enum TelegramNotificationStatus {
+  NOT_SENT
+  SENT
+  FAILED
+}
+
+enum TelegramConversationStep {
+  NONE
+  AWAITING_DESIGNATION
+  AWAITING_QUANTITY
+  AWAITING_CONDITION
+  AWAITING_NOTE
+}
+
+enum TelegramConversationAction {
+  CONFIRM
+  PARTIAL
 }
 
 enum ReservationStatus {
@@ -109,10 +145,12 @@ model User {
   holderId String? @unique
   holder   Holder? @relation(fields: [holderId], references: [id], onDelete: SetNull)
 
-  requests       SpareRequest[]
-  auditLogs      AuditLog[]
-  importBatches  InventoryImportBatch[] @relation("ImportBatchesUploaded")
-  importReviews  InventoryImportRow[] @relation("ImportRowsReviewed")
+  requests              SpareRequest[]
+  auditLogs             AuditLog[]
+  importBatches         InventoryImportBatch[] @relation("ImportBatchesUploaded")
+  importReviews         InventoryImportRow[] @relation("ImportRowsReviewed")
+  telegramLinkTokens    TelegramLinkToken[] @relation("TelegramLinkTokensCreated")
+  telegramLinksCreated  TelegramAccountLink[] @relation("TelegramLinksCreated")
 
   @@index([role])
 }
@@ -137,11 +175,14 @@ model Holder {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  users         User[]
-  inventory     InventoryItem[]
-  verifications VerificationRequest[]
-  reservations  Reservation[]
-  importBatches InventoryImportBatch[]
+  users                  User[]
+  inventory              InventoryItem[]
+  verifications          VerificationRequest[]
+  reservations           Reservation[]
+  importBatches          InventoryImportBatch[]
+  telegramLink           TelegramAccountLink?
+  telegramLinkTokens     TelegramLinkToken[]
+  verificationResponses  VerificationResponse[]
 
   @@index([active, country])
   @@index([city])
@@ -181,9 +222,10 @@ model InventoryItem {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  verifications VerificationRequest[]
-  reservations  Reservation[]
-  importRow     InventoryImportRow?
+  verifications         VerificationRequest[]
+  verificationResponses VerificationResponse[]
+  reservations          Reservation[]
+  importRow             InventoryImportRow?
 
   @@unique([holderId, normalizedDesignation, manufacturer, condition])
   @@index([normalizedDesignation])
@@ -227,36 +269,56 @@ model SpareRequest {
   @@index([urgency, status])
 }
 
-/// A physical stock check sent to one holder for one request. No message
-/// channel is implemented; records are created through the API only.
+/// A physical stock check sent to one holder for one request. Telegram is the
+/// only delivery and response channel. A confirmation records holder-reported
+/// stock, not genuine-product verification or interchangeability.
 model VerificationRequest {
-  id                   String             @id @default(cuid())
+  id                   String                      @id @default(cuid())
   /// Public reference, for example "V-0912".
-  reference            String             @unique @db.VarChar(32)
+  reference            String                      @unique @db.VarChar(32)
   requestId            String
-  request              SpareRequest       @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  request              SpareRequest                @relation(fields: [requestId], references: [id], onDelete: Cascade)
   holderId             String
-  holder               Holder             @relation(fields: [holderId], references: [id], onDelete: Restrict)
+  holder               Holder                      @relation(fields: [holderId], references: [id], onDelete: Restrict)
   inventoryItemId      String?
-  inventoryItem        InventoryItem?     @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
-  status               VerificationStatus @default(PENDING)
+  inventoryItem        InventoryItem?              @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  status               VerificationStatus          @default(PENDING)
   requestedQuantity    Int
-  confirmedDesignation String?            @db.VarChar(120)
+  confirmedDesignation String?                     @db.VarChar(120)
   confirmedQuantity    Int?
-  confirmedCondition   PartCondition?
-  responseNote         String?            @db.Text
-  /// How the answer reached us. No channel integration exists yet.
-  responseSource       String?            @db.VarChar(40)
-  requestedAt          DateTime           @default(now())
+  confirmedCondition   VerificationCondition?
+  responseNote         String?                     @db.Text
+  /// How the answer reached us: "telegram" for live bot responses.
+  responseSource       String?                     @db.VarChar(40)
+  requestedAt          DateTime                    @default(now())
   respondedAt          DateTime?
   expiresAt            DateTime
-  createdAt            DateTime           @default(now())
-  updatedAt            DateTime           @updatedAt
+  createdAt            DateTime                    @default(now())
+  updatedAt            DateTime                    @updatedAt
+
+  // Outbound Telegram delivery state. Message and chat ids are private.
+  notificationStatus   TelegramNotificationStatus  @default(NOT_SENT)
+  notificationAttempts Int                         @default(0)
+  notificationMessageId String?                    @db.VarChar(64)
+  notificationChatId   String?                     @db.VarChar(32)
+  notificationSentAt   DateTime?
+  notificationError    String?                     @db.Text
+
+  // Multi-step Telegram conversation state for confirm / partial answers.
+  conversationStep     TelegramConversationStep    @default(NONE)
+  conversationAction   TelegramConversationAction?
+  draftDesignation     String?                     @db.VarChar(120)
+  draftQuantity        Int?
+  draftCondition       VerificationCondition?
+  conversationUpdatedAt DateTime?
+
+  response             VerificationResponse?
 
   @@unique([requestId, holderId])
   @@index([status, expiresAt])
   @@index([holderId, createdAt])
   @@index([inventoryItemId])
+  @@index([status, conversationStep])
 }
 
 /// A time-limited hold on stock. Reservation lifecycle logic is not implemented
@@ -348,6 +410,84 @@ model InventoryImportRow {
   @@unique([batchId, rowNumber])
   @@index([batchId, reviewStatus])
   @@index([reviewerId])
+}
+
+/// One-time code that links a Telegram chat to a holder. Only the hash is
+/// stored; the raw token appears once in the deep link.
+model TelegramLinkToken {
+  id            String    @id @default(cuid())
+  holderId      String
+  holder        Holder    @relation(fields: [holderId], references: [id], onDelete: Cascade)
+  createdById   String
+  createdBy     User      @relation("TelegramLinkTokensCreated", fields: [createdById], references: [id], onDelete: Restrict)
+  tokenHash     String    @unique @db.VarChar(64)
+  expiresAt     DateTime
+  usedAt        DateTime?
+  usedByChatId  String?   @db.VarChar(32)
+  createdAt     DateTime  @default(now())
+
+  @@index([holderId, createdAt])
+  @@index([expiresAt])
+}
+
+/// Verified Telegram chat and user linked to one holder. Unique constraints
+/// keep one chat on one holder and one holder on one chat.
+model TelegramAccountLink {
+  id                  String               @id @default(cuid())
+  holderId            String               @unique
+  holder              Holder               @relation(fields: [holderId], references: [id], onDelete: Cascade)
+  telegramChatId      String               @unique @db.VarChar(32)
+  telegramUserId      String               @unique @db.VarChar(32)
+  telegramUsername    String?              @db.VarChar(64)
+  telegramDisplayName String?              @db.VarChar(160)
+  linkedAt            DateTime             @default(now())
+  linkedById          String?
+  linkedBy            User?                @relation("TelegramLinksCreated", fields: [linkedById], references: [id], onDelete: SetNull)
+  updatedAt           DateTime             @updatedAt
+  responses           VerificationResponse[]
+}
+
+/// Webhook update deduplication record. `updateId` is unique so repeated
+/// Telegram deliveries have no second effect.
+model TelegramUpdate {
+  id             String    @id @default(cuid())
+  updateId       BigInt    @unique
+  kind           String    @db.VarChar(32)
+  chatId         String?   @db.VarChar(32)
+  telegramUserId String?   @db.VarChar(32)
+  status         String    @default("RECEIVED") @db.VarChar(24)
+  errorMessage   String?   @db.Text
+  receivedAt     DateTime  @default(now())
+  processedAt    DateTime?
+
+  @@index([chatId, receivedAt])
+  @@index([status, receivedAt])
+}
+
+/// Immutable record of a holder's Telegram verification answer.
+model VerificationResponse {
+  id                      String                     @id @default(cuid())
+  verificationRequestId   String                     @unique
+  verificationRequest     VerificationRequest        @relation(fields: [verificationRequestId], references: [id], onDelete: Cascade)
+  holderId                String
+  holder                  Holder                     @relation(fields: [holderId], references: [id], onDelete: Restrict)
+  inventoryItemId         String?
+  inventoryItem           InventoryItem?             @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  telegramAccountLinkId   String?
+  telegramAccountLink     TelegramAccountLink?       @relation(fields: [telegramAccountLinkId], references: [id], onDelete: SetNull)
+  outcome                 VerificationResponseOutcome
+  confirmedDesignation    String?                    @db.VarChar(120)
+  confirmedQuantity       Int?
+  confirmedCondition      VerificationCondition?
+  note                    String?                    @db.Text
+  source                  String                     @default("telegram") @db.VarChar(32)
+  responderTelegramUserId String                     @db.VarChar(32)
+  responderTelegramChatId String                     @db.VarChar(32)
+  respondedAt             DateTime                   @default(now())
+  createdAt               DateTime                   @default(now())
+
+  @@index([holderId, respondedAt])
+  @@index([inventoryItemId])
 }
 
 /// Append-only event record. Writes happen in the same transaction as the

@@ -117,6 +117,31 @@ export function createPrismaMatchRepository(db: PrismaClient): MatchRepository {
       };
     },
 
+    async listVerificationsForRequest(requestId: string) {
+      return db.verificationRequest.findMany({
+        where: { requestId },
+        select: {
+          id: true,
+          reference: true,
+          holderId: true,
+          inventoryItemId: true,
+          status: true,
+          requestedQuantity: true,
+          confirmedDesignation: true,
+          confirmedQuantity: true,
+          confirmedCondition: true,
+          responseNote: true,
+          responseSource: true,
+          requestedAt: true,
+          respondedAt: true,
+          expiresAt: true,
+          notificationStatus: true,
+          notificationAttempts: true,
+        },
+        orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
+      });
+    },
+
     async recordAcknowledgement(record: AcknowledgementRecord): Promise<void> {
       await db.auditLog.create({
         data: {

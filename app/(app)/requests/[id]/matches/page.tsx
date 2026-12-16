@@ -200,8 +200,9 @@ export default async function MatchesPage({ params }: PageProps) {
 
       <DemoNote className="mb-4" tone="accent">
         Live match output. T1 means the stated attributes agree. It is not a
-        physical interchangeability check. No stock is reserved and no holder is
-        contacted by this page.
+        physical interchangeability check. No stock is reserved automatically. Ranked
+        candidates can receive a Telegram physical check from their card; a holder
+        answer updates stock and audit records only.
       </DemoNote>
 
       <Panel title="Request details as stored" meta="Dimensions are shown exactly as recorded" className="mb-4" bodyClassName="p-0">

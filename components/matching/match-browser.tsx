@@ -73,6 +73,29 @@ export function MatchBrowser({
     data.tiers.unverified.length +
     data.tiers.rejected.length;
 
+  async function reloadMatches() {
+    try {
+      const response = await fetch(
+        `/api/requests/${encodeURIComponent(requestId)}/matches`,
+        { cache: "no-store", headers: { accept: "application/json" } },
+      );
+      const body = await response.json().catch(() => null);
+      if (!response.ok || !body || body.data === null) {
+        setAckError(
+          body?.error?.message ??
+            "The check was saved but the match list could not be refreshed. Reload the page.",
+        );
+        return;
+      }
+      setData(body.data as MatchesDto);
+      setAckError(null);
+    } catch {
+      setAckError(
+        "The check was saved but the match list could not be refreshed. Reload the page.",
+      );
+    }
+  }
+
   async function acknowledgeT3() {
     setAckState("working");
     setAckError(null);
@@ -208,6 +231,8 @@ export function MatchBrowser({
                       key={candidate.inventoryItemId}
                       candidate={candidate}
                       position={candidate.rank ?? undefined}
+                      requestId={requestId}
+                      onVerificationChanged={reloadMatches}
                     />
                   ))
                 ) : (
@@ -250,6 +275,8 @@ export function MatchBrowser({
                   candidate={candidate}
                   position={candidate.rank ?? undefined}
                   acknowledged
+                  requestId={requestId}
+                  onVerificationChanged={reloadMatches}
                 />
               ))}
             </div>

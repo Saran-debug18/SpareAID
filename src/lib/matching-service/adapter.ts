@@ -14,7 +14,11 @@ import type {
   ParsedDesignationDto,
   ParsedValueDto,
 } from "./dto.ts";
-import type { InventoryRow, RequestRow } from "./repository.ts";
+import type {
+  InventoryRow,
+  RequestRow,
+  VerificationSummaryRow,
+} from "./repository.ts";
 
 /**
  * Database to engine adapter.
@@ -201,12 +205,61 @@ export function freshnessOf(
   };
 }
 
+function verificationDtoOf(
+  verification: VerificationSummaryRow | null | undefined,
+  now: Date,
+  staleAfterDays: number,
+): CandidateDto["verification"] {
+  if (!verification) return null;
+  const answerWindowEnded =
+    verification.status === "PENDING" &&
+    verification.expiresAt.getTime() <= now.getTime();
+  const status = answerWindowEnded ? "TIMED_OUT" : verification.status;
+  const confirmed =
+    status === "CONFIRMED" || status === "PARTIALLY_AVAILABLE";
+  const respondedAgeDays = verification.respondedAt
+    ? Math.max(
+        0,
+        Math.floor((now.getTime() - verification.respondedAt.getTime()) / DAY_MS),
+      )
+    : null;
+  const fresh =
+    confirmed &&
+    verification.respondedAt !== null &&
+    verification.respondedAt.getTime() <= verification.expiresAt.getTime() &&
+    verification.respondedAt.getTime() <= now.getTime() &&
+    respondedAgeDays !== null &&
+    respondedAgeDays <= staleAfterDays;
+
+  return {
+    id: verification.id,
+    reference: verification.reference,
+    status,
+    requestedQuantity: verification.requestedQuantity,
+    confirmedDesignation: verification.confirmedDesignation,
+    confirmedQuantity: verification.confirmedQuantity,
+    confirmedCondition: verification.confirmedCondition,
+    note: verification.responseNote,
+    source: verification.responseSource,
+    requestedAt: verification.requestedAt.toISOString(),
+    respondedAt: verification.respondedAt
+      ? verification.respondedAt.toISOString()
+      : null,
+    expiresAt: verification.expiresAt.toISOString(),
+    expired: answerWindowEnded,
+    fresh,
+    deliveryStatus: verification.notificationStatus,
+    deliveryAttempts: verification.notificationAttempts,
+  };
+}
+
 /** One engine candidate plus the stock facts around it. */
 export function toCandidateDto(
   candidate: MatchCandidate,
   row: InventoryRow,
   now: Date,
   staleAfterDays: number,
+  verification: VerificationSummaryRow | null = null,
 ): CandidateDto {
   return {
     inventoryItemId: row.id,
@@ -234,5 +287,6 @@ export function toCandidateDto(
     acknowledgement: candidate.acknowledgement,
     availability: availabilityOf(row),
     freshness: freshnessOf(row, now, staleAfterDays),
+    verification: verificationDtoOf(verification, now, staleAfterDays),
   };
 }

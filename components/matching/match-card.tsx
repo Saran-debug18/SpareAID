@@ -3,6 +3,7 @@ import { BadgeCheck, Clock3, FileWarning, MapPin, ShieldQuestion } from "lucide-
 import { btn } from "@/components/app/button-styles";
 import { StatusPill } from "@/components/app/status-pill";
 import { AttributeTable } from "@/components/matching/attribute-table";
+import { RequestVerificationButton } from "@/components/matching/request-verification-button";
 import { tierMeta } from "@/components/matching/tier-meta";
 import type { CandidateDto } from "@/src/lib/matching-service/dto";
 
@@ -14,19 +15,87 @@ function conditionLabel(condition: string): string {
       return "Used";
     case "REFURBISHED":
       return "Refurbished";
+    case "DAMAGED":
+      return "Damaged";
+    case "UNKNOWN":
+      return "Unknown";
     default:
       return condition;
   }
+}
+
+function shortDate(iso: string | null): string {
+  if (!iso) return "—";
+  return new Date(iso).toISOString().slice(0, 16).replace("T", " ") + "Z";
+}
+
+function verificationTone(verification: CandidateDto["verification"]): "positive" | "pending" | "negative" | "muted" | "neutral" {
+  if (!verification) return "neutral";
+  if (
+    (verification.status === "CONFIRMED" ||
+      verification.status === "PARTIALLY_AVAILABLE") &&
+    verification.fresh
+  ) {
+    return "positive";
+  }
+  if (verification.status === "PENDING") return "pending";
+  if (
+    verification.status === "UNAVAILABLE" ||
+    verification.status === "NEEDS_CLARIFICATION" ||
+    (verification.status === "CONFIRMED" ||
+      verification.status === "PARTIALLY_AVAILABLE")
+  ) {
+    return verification.status === "UNAVAILABLE" ||
+      verification.status === "NEEDS_CLARIFICATION"
+      ? "negative"
+      : "pending";
+  }
+  return "muted";
+}
+
+function verificationSummary(verification: NonNullable<CandidateDto["verification"]>): string {
+  if (verification.status === "CONFIRMED" || verification.status === "PARTIALLY_AVAILABLE") {
+    const verb = verification.status === "PARTIALLY_AVAILABLE" ? "partially confirmed" : "confirmed";
+    const parts = [
+      `Holder ${verb}`,
+      verification.confirmedQuantity !== null ? `${verification.confirmedQuantity} pcs` : null,
+      verification.confirmedCondition ? conditionLabel(verification.confirmedCondition) : null,
+      verification.confirmedDesignation ?? null,
+      verification.fresh ? "fresh" : "stale — not fresh",
+      `${shortDate(verification.respondedAt)} via Telegram`,
+    ].filter(Boolean);
+    return parts.join(" · ");
+  }
+  if (verification.status === "UNAVAILABLE") {
+    return `Holder reported unavailable · ${shortDate(verification.respondedAt)} via Telegram`;
+  }
+  if (verification.status === "NEEDS_CLARIFICATION") {
+    return `Holder requested assistance · ${shortDate(verification.respondedAt)} via Telegram`;
+  }
+  if (verification.status === "PENDING") {
+    if (verification.deliveryStatus === "FAILED") {
+      return `Telegram delivery failed after ${verification.deliveryAttempts} attempt${verification.deliveryAttempts === 1 ? "" : "s"} · retry available`;
+    }
+    return `Check sent to holder · waiting for answer · expires ${shortDate(verification.expiresAt)}`;
+  }
+  if (verification.status === "TIMED_OUT") {
+    return `Check expired without a holder answer · ${shortDate(verification.expiresAt)}`;
+  }
+  return `Telegram check ${verification.status.toLowerCase()}`;
 }
 
 export function MatchCard({
   candidate,
   position,
   acknowledged = false,
+  requestId,
+  onVerificationChanged,
 }: {
   candidate: CandidateDto;
   position?: number;
   acknowledged?: boolean;
+  requestId?: string;
+  onVerificationChanged?: () => Promise<void>;
 }) {
   const meta = tierMeta[candidate.tier];
   const unverified = candidate.tier === "T4";
@@ -83,6 +152,17 @@ export function MatchCard({
           </p>
         </div>
       </header>
+
+      {candidate.verification ? (
+        <div className="flex flex-wrap items-center gap-2 border-b border-charcoal/10 bg-ivory/40 px-4 py-2.5 sm:px-5">
+          <StatusPill tone={verificationTone(candidate.verification)}>
+            Telegram check
+          </StatusPill>
+          <span className="text-[11px] leading-relaxed text-charcoal/65">
+            {verificationSummary(candidate.verification)}
+          </span>
+        </div>
+      ) : null}
 
       <div className="grid border-b border-charcoal/10 sm:grid-cols-2 sm:divide-x sm:divide-charcoal/10">
         <dl className="space-y-2 px-4 py-3.5 sm:px-5">
@@ -200,9 +280,18 @@ export function MatchCard({
                 Combine holders
               </span>
             ) : null}
-            <Link href="/verification" className={`${btn.dark} px-3 py-2 text-[9px]`}>
-              Request physical check
-            </Link>
+            {requestId && onVerificationChanged ? (
+              <RequestVerificationButton
+                requestId={requestId}
+                inventoryItemId={candidate.inventoryItemId}
+                verification={candidate.verification}
+                onChanged={onVerificationChanged}
+              />
+            ) : (
+              <Link href="/verification" className={`${btn.dark} px-3 py-2 text-[9px]`}>
+                Request physical check
+              </Link>
+            )}
           </div>
         )}
       </footer>

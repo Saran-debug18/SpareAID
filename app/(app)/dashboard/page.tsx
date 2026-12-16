@@ -5,8 +5,10 @@ import { DemoNote } from "@/components/app/empty-state";
 import { PageHead } from "@/components/app/page-head";
 import { Panel } from "@/components/app/panel";
 import { btn } from "@/components/app/button-styles";
+import { getSessionUser } from "~/lib/auth";
 import { MetricStrip } from "@/components/dashboard/metric-strip";
 import { InventorySnapshot } from "@/components/dashboard/inventory-snapshot";
+import { TelegramConnectPanel } from "@/components/dashboard/telegram-connect-panel";
 import { SourcingChart } from "@/components/dashboard/sourcing-chart";
 import { VerificationFeed } from "@/components/dashboard/verification-feed";
 import { RequestTable } from "@/components/requests/request-table";
@@ -16,7 +18,9 @@ export const metadata: Metadata = {
   title: "Operations overview",
 };
 
-export default function DashboardPage() {
+export default async function DashboardPage() {
+  const user = await getSessionUser();
+
   return (
     <div>
       <PageHead
@@ -70,6 +74,12 @@ export default function DashboardPage() {
       <div className="mt-4">
         <SourcingChart />
       </div>
+
+      {user?.role === "HOLDER" ? (
+        <div className="mt-4">
+          <TelegramConnectPanel />
+        </div>
+      ) : null}
 
       <DemoNote className="mt-4" tone="accent">
         DEMO — Metrics, requests, holder answers and reservations on this screen are

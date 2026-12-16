@@ -12,7 +12,12 @@ import {
   toRequestPart,
 } from "./adapter.ts";
 import type { CandidateDto, MatchesDto } from "./dto.ts";
-import type { InventoryRow, MatchRepository, RequestRow } from "./repository.ts";
+import type {
+  InventoryRow,
+  MatchRepository,
+  RequestRow,
+  VerificationSummaryRow,
+} from "./repository.ts";
 
 /**
  * Request-to-match service.
@@ -109,6 +114,19 @@ export function createMatchService(
     const now = clock();
     const rows = await repository.listInventoryForMatching(candidateLimit);
     const inactiveCount = await repository.countInactiveHolderInventory();
+    const verificationRows = repository.listVerificationsForRequest
+      ? await repository.listVerificationsForRequest(requestId)
+      : [];
+    // The repository lists newest first, so the first entry per item is latest.
+    const latestVerificationByItem = new Map<string, VerificationSummaryRow>();
+    for (const verification of verificationRows) {
+      if (
+        verification.inventoryItemId &&
+        !latestVerificationByItem.has(verification.inventoryItemId)
+      ) {
+        latestVerificationByItem.set(verification.inventoryItemId, verification);
+      }
+    }
 
     const eligible: InventoryRow[] = [];
     let excludedUnavailable = 0;
@@ -154,7 +172,15 @@ export function createMatchService(
       list.flatMap((candidate) => {
         const row = candidate.id ? rowsById.get(candidate.id) : undefined;
         if (!row) return [];
-        return [toCandidateDto(candidate, row, now, staleAfterDays)];
+        return [
+          toCandidateDto(
+            candidate,
+            row,
+            now,
+            staleAfterDays,
+            latestVerificationByItem.get(row.id) ?? null,
+          ),
+        ];
       });
 
     const tiers = {
