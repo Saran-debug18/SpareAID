@@ -480,18 +480,21 @@ model TelegramAccountLink {
 /// Webhook update deduplication record. `updateId` is unique so repeated
 /// Telegram deliveries have no second effect.
 model TelegramUpdate {
-  id             String    @id @default(cuid())
-  updateId       BigInt    @unique
-  kind           String    @db.VarChar(32)
-  chatId         String?   @db.VarChar(32)
-  telegramUserId String?   @db.VarChar(32)
-  status         String    @default("RECEIVED") @db.VarChar(24)
-  errorMessage   String?   @db.Text
-  receivedAt     DateTime  @default(now())
-  processedAt    DateTime?
+  id                  String    @id @default(cuid())
+  updateId            BigInt    @unique
+  kind                String    @db.VarChar(32)
+  chatId              String?   @db.VarChar(32)
+  telegramUserId      String?   @db.VarChar(32)
+  status              String    @default("RECEIVED") @db.VarChar(24)
+  attempts            Int       @default(0)
+  processingStartedAt DateTime?
+  errorMessage        String?   @db.Text
+  receivedAt          DateTime  @default(now())
+  processedAt         DateTime?
 
   @@index([chatId, receivedAt])
   @@index([status, receivedAt])
+  @@index([status, processingStartedAt])
 }
 
 /// Immutable record of a holder's Telegram verification answer.

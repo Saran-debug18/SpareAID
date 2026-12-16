@@ -8,17 +8,18 @@ import {
   TelegramConfigError,
 } from "~/lib/telegram/config";
 import {
+  deliverTelegramWebhookUpdate,
   parseTelegramUpdate,
-  processTelegramUpdate,
 } from "~/lib/telegram/webhook";
 
 /**
  * POST /api/telegram/webhook
  *
  * Telegram Bot API webhook. Requests must carry the secret token in
- * `X-Telegram-Bot-Api-Secret-Token`. The update id is stored before processing
- * so a repeated delivery has no second effect. Callback data is validated
- * against the linked holder, the verification request and its state.
+ * `X-Telegram-Bot-Api-Secret-Token`. Updates follow a crash-safe lifecycle
+ * (`RECEIVED -> PROCESSING -> PROCESSED | FAILED`) with row-level locking and
+ * atomic completion so retries after crashes or failures succeed without
+ * duplicating completed side effects, and failed deliveries return non-2xx.
  */
 
 export const runtime = "nodejs";
@@ -31,15 +32,6 @@ function secretsEqual(provided: string, expected: string): boolean {
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length || a.length === 0) return false;
   return timingSafeEqual(a, b);
-}
-
-function isUniqueError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: string }).code === "P2002"
-  );
 }
 
 export async function POST(request: Request) {
@@ -82,66 +74,46 @@ export async function POST(request: Request) {
     }
 
     const db = getDb();
-    let recordId: string;
-    try {
-      const record = await db.telegramUpdate.create({
-        data: {
-          updateId: BigInt(parsed.updateId),
-          kind: parsed.kind,
-          chatId: parsed.kind === "other" ? parsed.chatId : parsed.chatId || null,
-          telegramUserId:
-            parsed.kind === "other" ? parsed.personId : parsed.person.id,
-          status: "RECEIVED",
-        },
-        select: { id: true },
+    const delivery = await deliverTelegramWebhookUpdate(db, parsed, config);
+
+    if (delivery.kind === "rate_limited") {
+      return apiSuccess({
+        ok: true,
+        rateLimited: true,
+        processed: false,
+        status: "IGNORED",
       });
-      recordId = record.id;
-    } catch (error) {
-      if (isUniqueError(error)) {
-        return apiSuccess({ ok: true, duplicate: true, processed: false });
-      }
-      throw error;
+    }
+    if (delivery.kind === "duplicate") {
+      return apiSuccess({
+        ok: true,
+        duplicate: true,
+        processed: false,
+        status: delivery.status,
+      });
+    }
+    if (delivery.kind === "in_progress") {
+      return apiFailure(
+        409,
+        "CONFLICT",
+        "Telegram update is currently being processed. Retry if delivery did not complete.",
+      );
+    }
+    if (delivery.kind === "failed") {
+      return apiFailure(
+        503,
+        "SERVICE_UNAVAILABLE",
+        "Telegram update processing failed; update marked FAILED for retry.",
+      );
     }
 
-    const now = new Date();
-    if (parsed.chatId) {
-      const since = new Date(now.getTime() - 60 * 1000);
-      const recent = await db.telegramUpdate.count({
-        where: { chatId: parsed.chatId, receivedAt: { gte: since } },
-      });
-      if (recent > config.maxUpdatesPerMinute) {
-        await db.telegramUpdate.update({
-          where: { id: recordId },
-          data: {
-            status: "IGNORED",
-            errorMessage: "Rate limit exceeded.",
-            processedAt: now,
-          },
-        });
-        return apiSuccess({ ok: true, rateLimited: true, processed: false });
-      }
-    }
-
-    try {
-      await processTelegramUpdate(db, parsed, config);
-      await db.telegramUpdate.update({
-        where: { id: recordId },
-        data: { status: "PROCESSED", processedAt: new Date() },
-      });
-      return apiSuccess({ ok: true, duplicate: false, processed: true });
-    } catch (error) {
-      const safeName = error instanceof Error ? error.name : "UnknownError";
-      await db.telegramUpdate.update({
-        where: { id: recordId },
-        data: {
-          status: "FAILED",
-          errorMessage: safeName.slice(0, 80),
-          processedAt: new Date(),
-        },
-      });
-      console.error(`[telegram] webhook processing failed: ${safeName}`);
-      return apiSuccess({ ok: true, duplicate: false, processed: false });
-    }
+    return apiSuccess({
+      ok: true,
+      duplicate: false,
+      processed: true,
+      status: "PROCESSED",
+      attempts: delivery.attempts,
+    });
   } catch (error) {
     return handleRouteError(error);
   }

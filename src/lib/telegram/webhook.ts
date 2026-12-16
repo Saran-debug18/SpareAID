@@ -1,16 +1,15 @@
-import type { PrismaClient } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { normalizeDesignation } from "../normalize.ts";
 import {
   buildConditionKeyboard,
   buildSkipNoteKeyboard,
   effectiveVerificationStatus,
-  expireOverdueVerifications,
-  finalizeVerificationResponse,
+  finalizeVerificationResponseTx,
   formatTelegramIdentity,
   serializeVerificationForEngineer,
   validateReportedQuantity,
-  VerificationAnswerError,
   verificationInclude,
   type VerificationRequestWithRelations,
 } from "../verification/service.ts";
@@ -203,6 +202,8 @@ export function parseTelegramUpdate(
 
 // ------------------------------------------------------------- helpers ---
 
+export const DEFAULT_TELEGRAM_PROCESSING_LEASE_MS = 30_000;
+
 type LinkRow = {
   id: string;
   holderId: string;
@@ -212,13 +213,24 @@ type LinkRow = {
   telegramDisplayName: string | null;
 };
 
-function isUniqueError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: string }).code === "P2002"
-  );
+type QueuedReply =
+  | {
+      kind: "message";
+      chatId: string;
+      text: string;
+      replyMarkup?: { inline_keyboard: TelegramInlineKeyboard };
+    }
+  | {
+      kind: "callback";
+      callbackId: string;
+      text: string;
+    };
+
+class TelegramClaimLostError extends Error {
+  constructor(message = "Telegram update processing claim was lost.") {
+    super(message);
+    this.name = "TelegramClaimLostError";
+  }
 }
 
 async function safeSend(
@@ -250,12 +262,25 @@ async function safeAnswer(
   }
 }
 
-async function findLinkedHolder(
-  db: PrismaClient,
+async function dispatchReplies(
+  config: TelegramConfig,
+  replies: QueuedReply[],
+): Promise<void> {
+  for (const reply of replies) {
+    if (reply.kind === "callback") {
+      await safeAnswer(config, reply.callbackId, reply.text);
+    } else {
+      await safeSend(config, reply.chatId, reply.text, reply.replyMarkup);
+    }
+  }
+}
+
+async function findLinkedHolderTx(
+  tx: Prisma.TransactionClient,
   chatId: string,
   userId: string,
 ): Promise<LinkRow | null> {
-  const link = await db.telegramAccountLink.findUnique({
+  const link = await tx.telegramAccountLink.findUnique({
     where: { telegramChatId: chatId },
     select: {
       id: true,
@@ -281,215 +306,174 @@ function linkHelpText(): string {
 
 // ------------------------------------------------------------- /start ---
 
-async function handleStart(
-  db: PrismaClient,
-  config: TelegramConfig,
+async function handleStartTx(
+  tx: Prisma.TransactionClient,
   update: Extract<ParsedTelegramUpdate, { kind: "message" }>,
   payload: string | null,
+  now: Date,
+  replies: QueuedReply[],
 ): Promise<void> {
   if (update.chatType !== "private") {
     return;
   }
-  const now = new Date();
   const chatId = update.chatId;
   const userId = update.person.id;
 
   if (!payload) {
-    const existing = await findLinkedHolder(db, chatId, userId);
-    await safeSend(
-      config,
+    const existing = await findLinkedHolderTx(tx, chatId, userId);
+    replies.push({
+      kind: "message",
       chatId,
-      existing
+      text: existing
         ? "This chat is linked to SpareAid. Physical stock verification requests will arrive here."
         : linkHelpText(),
-    );
+    });
     return;
   }
 
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(payload)) {
-    await safeSend(
-      config,
+    replies.push({
+      kind: "message",
       chatId,
-      "This SpareAid link code is invalid or has expired. Generate a new code in SpareAid.",
-    );
+      text: "This SpareAid link code is invalid or has expired. Generate a new code in SpareAid.",
+    });
     return;
   }
 
   const tokenHash = hashTelegramLinkToken(payload);
-  const token = await db.telegramLinkToken.findUnique({
+  const token = await tx.telegramLinkToken.findUnique({
     where: { tokenHash },
     include: { holder: { select: { id: true, code: true, active: true } } },
   });
 
   if (!token || token.usedAt || token.expiresAt.getTime() <= now.getTime()) {
     if (token) {
-      await db.auditLog
-        .create({
-          data: {
-            action: "telegram.link.rejected",
-            entityType: "Holder",
-            entityId: token.holderId,
-            actorId: null,
-            summary: "Expired or already-used Telegram link code was rejected.",
-            metadata: {
-              reason: token.usedAt ? "token_used" : "token_expired",
-              telegramChatId: chatId,
-              telegramUserId: userId,
-              linkTokenId: token.id,
-            },
+      await tx.auditLog.create({
+        data: {
+          action: "telegram.link.rejected",
+          entityType: "Holder",
+          entityId: token.holderId,
+          actorId: null,
+          summary: "Expired or already-used Telegram link code was rejected.",
+          metadata: {
+            reason: token.usedAt ? "token_used" : "token_expired",
+            telegramChatId: chatId,
+            telegramUserId: userId,
+            linkTokenId: token.id,
           },
-        })
-        .catch(() => undefined);
+        },
+      });
     }
-    await safeSend(
-      config,
+    replies.push({
+      kind: "message",
       chatId,
-      "This SpareAid link code is invalid or has expired. Generate a new code in SpareAid.",
-    );
+      text: "This SpareAid link code is invalid or has expired. Generate a new code in SpareAid.",
+    });
     return;
   }
 
   if (!token.holder.active) {
-    await safeSend(
-      config,
+    replies.push({
+      kind: "message",
       chatId,
-      "This SpareAid holder is inactive. Contact a SpareAid coordinator.",
-    );
+      text: "This SpareAid holder is inactive. Contact a SpareAid coordinator.",
+    });
     return;
   }
 
-  const conflict = await db.telegramAccountLink.findFirst({
+  const conflict = await tx.telegramAccountLink.findFirst({
     where: {
       OR: [{ telegramChatId: chatId }, { telegramUserId: userId }],
     },
     select: { holderId: true },
   });
   if (conflict && conflict.holderId !== token.holderId) {
-    await db.auditLog
-      .create({
-        data: {
-          action: "telegram.link.rejected",
-          entityType: "Holder",
-          entityId: token.holderId,
-          actorId: null,
-          summary: "Telegram account is already linked to another holder.",
-          metadata: {
-            reason: "telegram_account_in_use",
-            telegramChatId: chatId,
-            telegramUserId: userId,
-            linkTokenId: token.id,
-          },
-        },
-      })
-      .catch(() => undefined);
-    await safeSend(
-      config,
-      chatId,
-      "This Telegram account is already linked to another SpareAid holder. Each Telegram account can link to one holder only.",
-    );
-    return;
-  }
-
-  let linked = false;
-  try {
-    await db.$transaction(async (tx) => {
-      const claimed = await tx.telegramLinkToken.updateMany({
-        where: {
-          id: token.id,
-          usedAt: null,
-          expiresAt: { gt: now },
-        },
-        data: { usedAt: now, usedByChatId: chatId },
-      });
-      if (claimed.count !== 1) {
-        return;
-      }
-
-      const link = await tx.telegramAccountLink.upsert({
-        where: { holderId: token.holderId },
-        create: {
-          holderId: token.holderId,
+    await tx.auditLog.create({
+      data: {
+        action: "telegram.link.rejected",
+        entityType: "Holder",
+        entityId: token.holderId,
+        actorId: null,
+        summary: "Telegram account is already linked to another holder.",
+        metadata: {
+          reason: "telegram_account_in_use",
           telegramChatId: chatId,
           telegramUserId: userId,
-          telegramUsername: update.person.username,
-          telegramDisplayName: update.person.displayName,
-          linkedAt: now,
-          linkedById: token.createdById,
+          linkTokenId: token.id,
         },
-        update: {
-          telegramChatId: chatId,
-          telegramUserId: userId,
-          telegramUsername: update.person.username,
-          telegramDisplayName: update.person.displayName,
-          linkedAt: now,
-          linkedById: token.createdById,
-        },
-        select: { id: true },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          action: "telegram.account.linked",
-          entityType: "Holder",
-          entityId: token.holderId,
-          actorId: token.createdById,
-          summary: `Telegram account linked to holder ${token.holder.code}.`,
-          metadata: {
-            telegramAccountLinkId: link.id,
-            linkTokenId: token.id,
-            holderId: token.holderId,
-            holderCode: token.holder.code,
-            telegramChatId: chatId,
-            telegramUserId: userId,
-            telegramUsername: update.person.username,
-          },
-        },
-      });
-      linked = true;
+      },
     });
-  } catch (error) {
-    if (isUniqueError(error)) {
-      await db.auditLog
-        .create({
-          data: {
-            action: "telegram.link.rejected",
-            entityType: "Holder",
-            entityId: token.holderId,
-            actorId: null,
-            summary: "Telegram link conflict: account is already linked.",
-            metadata: {
-              reason: "telegram_account_in_use",
-              telegramChatId: chatId,
-              telegramUserId: userId,
-              linkTokenId: token.id,
-            },
-          },
-        })
-        .catch(() => undefined);
-      await safeSend(
-        config,
-        chatId,
-        "This Telegram account is already linked to another SpareAid holder. Each Telegram account can link to one holder only.",
-      );
-      return;
-    }
-    throw error;
-  }
-
-  if (!linked) {
-    await safeSend(
-      config,
+    replies.push({
+      kind: "message",
       chatId,
-      "This SpareAid link code is invalid or has expired. Generate a new code in SpareAid.",
-    );
+      text: "This Telegram account is already linked to another SpareAid holder. Each Telegram account can link to one holder only.",
+    });
     return;
   }
 
-  await safeSend(
-    config,
+  const claimed = await tx.telegramLinkToken.updateMany({
+    where: {
+      id: token.id,
+      usedAt: null,
+      expiresAt: { gt: now },
+    },
+    data: { usedAt: now, usedByChatId: chatId },
+  });
+  if (claimed.count !== 1) {
+    replies.push({
+      kind: "message",
+      chatId,
+      text: "This SpareAid link code is invalid or has expired. Generate a new code in SpareAid.",
+    });
+    return;
+  }
+
+  const link = await tx.telegramAccountLink.upsert({
+    where: { holderId: token.holderId },
+    create: {
+      holderId: token.holderId,
+      telegramChatId: chatId,
+      telegramUserId: userId,
+      telegramUsername: update.person.username,
+      telegramDisplayName: update.person.displayName,
+      linkedAt: now,
+      linkedById: token.createdById,
+    },
+    update: {
+      telegramChatId: chatId,
+      telegramUserId: userId,
+      telegramUsername: update.person.username,
+      telegramDisplayName: update.person.displayName,
+      linkedAt: now,
+      linkedById: token.createdById,
+    },
+    select: { id: true },
+  });
+
+  await tx.auditLog.create({
+    data: {
+      action: "telegram.account.linked",
+      entityType: "Holder",
+      entityId: token.holderId,
+      actorId: token.createdById,
+      summary: `Telegram account linked to holder ${token.holder.code}.`,
+      metadata: {
+        telegramAccountLinkId: link.id,
+        linkTokenId: token.id,
+        holderId: token.holderId,
+        holderCode: token.holder.code,
+        telegramChatId: chatId,
+        telegramUserId: userId,
+        telegramUsername: update.person.username,
+      },
+    },
+  });
+
+  replies.push({
+    kind: "message",
     chatId,
-    `Connected to SpareAid holder ${token.holder.code}. Physical stock verification requests will arrive here. A reply is holder-reported stock, not a reservation or a compatibility decision.`,
-  );
+    text: `Connected to SpareAid holder ${token.holder.code}. Physical stock verification requests will arrive here. A reply is holder-reported stock, not a reservation or a compatibility decision.`,
+  });
 }
 
 // ---------------------------------------------------------- responses ---
@@ -508,9 +492,8 @@ function finalReplyText(row: VerificationRequestWithRelations): string {
   return `Recorded for ${row.reference}: assistance requested. No stock quantity was changed. A coordinator will follow up.`;
 }
 
-async function safeFinalize(
-  db: PrismaClient,
-  config: TelegramConfig,
+async function safeFinalizeTx(
+  tx: Prisma.TransactionClient,
   link: LinkRow,
   verificationRequestId: string,
   input: {
@@ -521,47 +504,76 @@ async function safeFinalize(
     note?: string | null;
     now?: Date;
   },
+  replies: QueuedReply[],
 ): Promise<{ ok: true; row: VerificationRequestWithRelations } | { ok: false; message: string }> {
-  try {
-    const row = await finalizeVerificationResponse(db, {
-      verificationRequestId,
-      link,
-      ...input,
-    });
-    await safeSend(config, link.telegramChatId, finalReplyText(row));
-    return { ok: true, row };
-  } catch (error) {
-    if (error instanceof VerificationAnswerError) {
-      if (error.reason === "EXPIRED") {
-        await expireOverdueVerifications(db, { id: verificationRequestId });
-      }
-      return { ok: false, message: error.message };
-    }
-    console.error(
-      `[telegram] verification response failed: ${error instanceof Error ? error.name : "unknown"}`,
-    );
-    return { ok: false, message: "The response could not be saved. Try again later." };
+  const outcome = await finalizeVerificationResponseTx(tx, {
+    verificationRequestId,
+    link,
+    ...input,
+  });
+  if (!outcome.ok) {
+    return { ok: false, message: outcome.message };
   }
+  replies.push({
+    kind: "message",
+    chatId: link.telegramChatId,
+    text: finalReplyText(outcome.verification),
+  });
+  return { ok: true, row: outcome.verification };
 }
 
-async function loadRequestWithRelations(
-  db: PrismaClient,
+async function loadRequestWithRelationsTx(
+  tx: Prisma.TransactionClient,
   id: string,
 ): Promise<VerificationRequestWithRelations | null> {
-  return db.verificationRequest.findUnique({
+  return tx.verificationRequest.findUnique({
     where: { id },
     include: verificationInclude,
   });
 }
 
-async function rejectExpiredIfNeeded(
-  db: PrismaClient,
-  row: { id: string; status: string; expiresAt: Date },
+async function rejectExpiredIfNeededTx(
+  tx: Prisma.TransactionClient,
+  row: {
+    id: string;
+    reference: string;
+    requestId: string;
+    holderId: string;
+    inventoryItemId: string | null;
+    status: string;
+    expiresAt: Date;
+  },
   now: Date,
 ): Promise<boolean> {
   if (row.status !== "PENDING") return false;
   if (row.expiresAt.getTime() > now.getTime()) return false;
-  await expireOverdueVerifications(db, { id: row.id }, now);
+  const expired = await tx.verificationRequest.updateMany({
+    where: { id: row.id, status: "PENDING" },
+    data: {
+      status: "TIMED_OUT",
+      conversationStep: "NONE",
+      conversationAction: null,
+      conversationUpdatedAt: now,
+    },
+  });
+  if (expired.count === 1) {
+    await tx.auditLog.create({
+      data: {
+        action: "verification.expired",
+        entityType: "VerificationRequest",
+        entityId: row.id,
+        actorId: null,
+        summary: `Verification request ${row.reference} expired before a holder answer.`,
+        metadata: {
+          reference: row.reference,
+          requestId: row.requestId,
+          holderId: row.holderId,
+          inventoryItemId: row.inventoryItemId,
+          expiresAt: row.expiresAt.toISOString(),
+        },
+      },
+    });
+  }
   return true;
 }
 
@@ -595,32 +607,29 @@ export function parseCallbackData(data: string): ParsedCallback | null {
   return null;
 }
 
-async function sendNotePrompt(
-  db: PrismaClient,
-  config: TelegramConfig,
-  link: LinkRow,
+function queueNotePrompt(
+  replies: QueuedReply[],
+  chatId: string,
   rowId: string,
-  now: Date,
-): Promise<void> {
-  await safeSend(
-    config,
-    link.telegramChatId,
-    "Step 4 of 4: Send an optional note about the stock, or press Skip note. Keep it under 500 characters.",
-    { inline_keyboard: buildSkipNoteKeyboard(rowId) },
-  );
+): void {
+  replies.push({
+    kind: "message",
+    chatId,
+    text: "Step 4 of 4: Send an optional note about the stock, or press Skip note. Keep it under 500 characters.",
+    replyMarkup: { inline_keyboard: buildSkipNoteKeyboard(rowId) },
+  });
 }
 
-async function applyCondition(
-  db: PrismaClient,
-  config: TelegramConfig,
+async function applyConditionTx(
+  tx: Prisma.TransactionClient,
   link: LinkRow,
-  verificationRequestId: string,
+  row: VerificationRequestWithRelations,
   condition: "NEW" | "USED" | "DAMAGED" | "UNKNOWN",
   now: Date,
+  replies: QueuedReply[],
 ): Promise<"ok" | "stale"> {
-  const row = await loadRequestWithRelations(db, verificationRequestId);
-  if (!row || row.holderId !== link.holderId) return "stale";
-  if (await rejectExpiredIfNeeded(db, row, now)) return "stale";
+  if (row.holderId !== link.holderId) return "stale";
+  if (await rejectExpiredIfNeededTx(tx, row, now)) return "stale";
   if (
     row.status !== "PENDING" ||
     row.conversationStep !== "AWAITING_CONDITION" ||
@@ -630,7 +639,7 @@ async function applyCondition(
   ) {
     return "stale";
   }
-  const updated = await db.verificationRequest.updateMany({
+  const updated = await tx.verificationRequest.updateMany({
     where: {
       id: row.id,
       status: "PENDING",
@@ -643,17 +652,17 @@ async function applyCondition(
     },
   });
   if (updated.count !== 1) return "stale";
-  await sendNotePrompt(db, config, link, row.id, now);
+  queueNotePrompt(replies, link.telegramChatId, row.id);
   return "ok";
 }
 
-async function finalizeFromDraft(
-  db: PrismaClient,
-  config: TelegramConfig,
+async function finalizeFromDraftTx(
+  tx: Prisma.TransactionClient,
   link: LinkRow,
   row: VerificationRequestWithRelations,
   note: string | null,
   now: Date,
+  replies: QueuedReply[],
 ): Promise<void> {
   if (
     !row.inventoryItem ||
@@ -663,11 +672,11 @@ async function finalizeFromDraft(
     row.draftQuantity === null ||
     row.draftCondition === null
   ) {
-    await safeSend(
-      config,
-      link.telegramChatId,
-      "This verification draft is incomplete. Start again from the verification message or request assistance.",
-    );
+    replies.push({
+      kind: "message",
+      chatId: link.telegramChatId,
+      text: "This verification draft is incomplete. Start again from the verification message or request assistance.",
+    });
     return;
   }
 
@@ -680,7 +689,7 @@ async function finalizeFromDraft(
     reservedQuantity: row.inventoryItem.reservedQuantity,
   });
   if (quantityError) {
-    await db.verificationRequest.update({
+    await tx.verificationRequest.update({
       where: { id: row.id },
       data: {
         conversationStep: "AWAITING_QUANTITY",
@@ -689,114 +698,167 @@ async function finalizeFromDraft(
         conversationUpdatedAt: now,
       },
     });
-    await safeSend(config, link.telegramChatId, `${quantityError} Enter the quantity again.`);
+    replies.push({
+      kind: "message",
+      chatId: link.telegramChatId,
+      text: `${quantityError} Enter the quantity again.`,
+    });
     return;
   }
 
-  await safeFinalize(db, config, link, row.id, {
-    outcome: action === "PARTIAL" ? "PARTIALLY_AVAILABLE" : "CONFIRMED",
-    confirmedDesignation: row.draftDesignation,
-    confirmedQuantity: row.draftQuantity,
-    confirmedCondition: row.draftCondition,
-    note,
-    now,
-  });
+  await safeFinalizeTx(
+    tx,
+    link,
+    row.id,
+    {
+      outcome: action === "PARTIAL" ? "PARTIALLY_AVAILABLE" : "CONFIRMED",
+      confirmedDesignation: row.draftDesignation,
+      confirmedQuantity: row.draftQuantity,
+      confirmedCondition: row.draftCondition,
+      note,
+      now,
+    },
+    replies,
+  );
 }
 
-async function handleCallback(
-  db: PrismaClient,
-  config: TelegramConfig,
+async function handleCallbackTx(
+  tx: Prisma.TransactionClient,
   update: Extract<ParsedTelegramUpdate, { kind: "callback_query" }>,
+  now: Date,
+  replies: QueuedReply[],
 ): Promise<void> {
   if (update.chatType !== "private") {
-    await safeAnswer(config, update.callbackId, "Use a private chat with the SpareAid bot.");
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "Use a private chat with the SpareAid bot.",
+    });
     return;
   }
-  const link = await findLinkedHolder(db, update.chatId, update.person.id);
+  const link = await findLinkedHolderTx(tx, update.chatId, update.person.id);
   if (!link) {
-    await safeAnswer(config, update.callbackId, "This Telegram account is not linked to SpareAid.");
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "This Telegram account is not linked to SpareAid.",
+    });
     return;
   }
 
   const parsed = update.data ? parseCallbackData(update.data) : null;
   if (!parsed) {
-    await safeAnswer(config, update.callbackId, "Unsupported action.");
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "Unsupported action.",
+    });
     return;
   }
 
-  const now = new Date();
-  const row = await loadRequestWithRelations(db, parsed.id);
+  await tx.$queryRaw`
+    SELECT "id" FROM "VerificationRequest" WHERE "id" = ${parsed.id} FOR UPDATE
+  `;
+
+  const row = await loadRequestWithRelationsTx(tx, parsed.id);
   if (!row) {
-    await safeAnswer(config, update.callbackId, "Verification request not found.");
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "Verification request not found.",
+    });
     return;
   }
   if (row.holderId !== link.holderId) {
-    await db.auditLog
-      .create({
-        data: {
-          action: "telegram.callback.rejected",
-          entityType: "VerificationRequest",
-          entityId: row.id,
-          actorId: null,
-          summary: "Telegram callback rejected: linked holder does not own the verification request.",
-          metadata: {
-            reason: "wrong_holder",
-            verificationRequestId: row.id,
-            requestId: row.requestId,
-            holderId: row.holderId,
-            linkedHolderId: link.holderId,
-            telegramUserId: link.telegramUserId,
-            telegramChatId: link.telegramChatId,
-          },
+    await tx.auditLog.create({
+      data: {
+        action: "telegram.callback.rejected",
+        entityType: "VerificationRequest",
+        entityId: row.id,
+        actorId: null,
+        summary: "Telegram callback rejected: linked holder does not own the verification request.",
+        metadata: {
+          reason: "wrong_holder",
+          verificationRequestId: row.id,
+          requestId: row.requestId,
+          holderId: row.holderId,
+          linkedHolderId: link.holderId,
+          telegramUserId: link.telegramUserId,
+          telegramChatId: link.telegramChatId,
         },
-      })
-      .catch(() => undefined);
-    await safeAnswer(config, update.callbackId, "Not authorized for this request.");
+      },
+    });
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "Not authorized for this request.",
+    });
     return;
   }
 
   if (row.status !== "PENDING") {
-    await safeAnswer(config, update.callbackId, "This verification request is already closed.");
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "This verification request is already closed.",
+    });
     return;
   }
-  if (await rejectExpiredIfNeeded(db, row, now)) {
-    await safeAnswer(config, update.callbackId, "This verification request has expired.");
+  if (await rejectExpiredIfNeededTx(tx, row, now)) {
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "This verification request has expired.",
+    });
     return;
   }
 
   if (parsed.kind === "action") {
     if (parsed.action === "u") {
-      const result = await safeFinalize(db, config, link, row.id, {
-        outcome: "UNAVAILABLE",
-        now,
-      });
-      await safeAnswer(
-        config,
-        update.callbackId,
-        result.ok ? "Recorded unavailable." : result.message,
+      const result = await safeFinalizeTx(
+        tx,
+        link,
+        row.id,
+        { outcome: "UNAVAILABLE", now },
+        replies,
       );
+      replies.push({
+        kind: "callback",
+        callbackId: update.callbackId,
+        text: result.ok ? "Recorded unavailable." : result.message,
+      });
       return;
     }
     if (parsed.action === "h") {
-      const result = await safeFinalize(db, config, link, row.id, {
-        outcome: "NEEDS_CLARIFICATION",
-        note: "Holder requested assistance via Telegram.",
-        now,
-      });
-      await safeAnswer(
-        config,
-        update.callbackId,
-        result.ok ? "Assistance requested." : result.message,
+      const result = await safeFinalizeTx(
+        tx,
+        link,
+        row.id,
+        {
+          outcome: "NEEDS_CLARIFICATION",
+          note: "Holder requested assistance via Telegram.",
+          now,
+        },
+        replies,
       );
+      replies.push({
+        kind: "callback",
+        callbackId: update.callbackId,
+        text: result.ok ? "Assistance requested." : result.message,
+      });
       return;
     }
 
     if (!row.inventoryItem) {
-      await safeAnswer(config, update.callbackId, "This request has no inventory record.");
+      replies.push({
+        kind: "callback",
+        callbackId: update.callbackId,
+        text: "This request has no inventory record.",
+      });
       return;
     }
     const action = parsed.action === "p" ? "PARTIAL" : "CONFIRM";
-    const updated = await db.verificationRequest.updateMany({
+    const updated = await tx.verificationRequest.updateMany({
       where: { id: row.id, status: "PENDING" },
       data: {
         conversationAction: action,
@@ -808,38 +870,46 @@ async function handleCallback(
       },
     });
     if (updated.count !== 1) {
-      await safeAnswer(config, update.callbackId, "This verification request is already closed.");
+      replies.push({
+        kind: "callback",
+        callbackId: update.callbackId,
+        text: "This verification request is already closed.",
+      });
       return;
     }
-    await safeAnswer(
-      config,
-      update.callbackId,
-      action === "PARTIAL"
-        ? "Enter the details for partial availability."
-        : "Enter the details to confirm availability.",
-    );
-    await safeSend(
-      config,
-      link.telegramChatId,
-      `Verification ${row.reference}\nStep 1 of 4: Reply with the part designation you see on the part. Expected designation: ${row.inventoryItem.designation}.`,
-    );
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text:
+        action === "PARTIAL"
+          ? "Enter the details for partial availability."
+          : "Enter the details to confirm availability.",
+    });
+    replies.push({
+      kind: "message",
+      chatId: link.telegramChatId,
+      text: `Verification ${row.reference}\nStep 1 of 4: Reply with the part designation you see on the part. Expected designation: ${row.inventoryItem.designation}.`,
+    });
     return;
   }
 
   if (parsed.kind === "condition") {
-    const result = await applyCondition(
-      db,
-      config,
+    const result = await applyConditionTx(
+      tx,
       link,
-      row.id,
+      row,
       parsed.condition,
       now,
+      replies,
     );
-    await safeAnswer(
-      config,
-      update.callbackId,
-      result === "ok" ? "Condition saved." : "This verification is not waiting for a condition.",
-    );
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text:
+        result === "ok"
+          ? "Condition saved."
+          : "This verification is not waiting for a condition.",
+    });
     return;
   }
 
@@ -851,19 +921,28 @@ async function handleCallback(
     row.draftQuantity === null ||
     row.draftCondition === null
   ) {
-    await safeAnswer(config, update.callbackId, "This verification is not waiting for a note.");
+    replies.push({
+      kind: "callback",
+      callbackId: update.callbackId,
+      text: "This verification is not waiting for a note.",
+    });
     return;
   }
-  await safeAnswer(config, update.callbackId, "Note skipped.");
-  await finalizeFromDraft(db, config, link, row, null, now);
+  replies.push({
+    kind: "callback",
+    callbackId: update.callbackId,
+    text: "Note skipped.",
+  });
+  await finalizeFromDraftTx(tx, link, row, null, now, replies);
 }
 
 // ------------------------------------------------------ plain messages ---
 
-async function handleMessage(
-  db: PrismaClient,
-  config: TelegramConfig,
+async function handleMessageTx(
+  tx: Prisma.TransactionClient,
   update: Extract<ParsedTelegramUpdate, { kind: "message" }>,
+  now: Date,
+  replies: QueuedReply[],
 ): Promise<void> {
   if (update.chatType !== "private") {
     return;
@@ -871,7 +950,11 @@ async function handleMessage(
 
   const text = update.text.trim();
   if (!text) {
-    await safeSend(config, update.chatId, linkHelpText());
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text: linkHelpText(),
+    });
     return;
   }
 
@@ -879,40 +962,71 @@ async function handleMessage(
     const first = text.split(/\s+/, 2);
     const command = first[0].split("@")[0].toLowerCase();
     if (command === "/start") {
-      await handleStart(db, config, update, first[1] ?? null);
+      await handleStartTx(tx, update, first[1] ?? null, now, replies);
       return;
     }
   }
 
-  const link = await findLinkedHolder(db, update.chatId, update.person.id);
+  const link = await findLinkedHolderTx(tx, update.chatId, update.person.id);
   if (!link) {
-    await safeSend(config, update.chatId, UNLINKED_TEXT);
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text: UNLINKED_TEXT,
+    });
     return;
   }
 
-  const now = new Date();
-  const row = await db.verificationRequest.findFirst({
+  const candidate = await tx.verificationRequest.findFirst({
     where: {
       holderId: link.holderId,
       status: "PENDING",
       conversationStep: { not: "NONE" },
       expiresAt: { gt: now },
     },
-    include: verificationInclude,
+    select: { id: true },
     orderBy: [{ conversationUpdatedAt: "desc" }, { id: "desc" }],
   });
 
-  if (!row) {
-    await safeSend(
-      config,
-      update.chatId,
-      "There is no open verification question for this holder. When a stock check arrives, choose a button and follow the questions.",
-    );
+  if (!candidate) {
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text: "There is no open verification question for this holder. When a stock check arrives, choose a button and follow the questions.",
+    });
+    return;
+  }
+
+  await tx.$queryRaw`
+    SELECT "id" FROM "VerificationRequest" WHERE "id" = ${candidate.id} FOR UPDATE
+  `;
+
+  const row = await loadRequestWithRelationsTx(tx, candidate.id);
+  if (
+    !row ||
+    row.holderId !== link.holderId ||
+    row.status !== "PENDING" ||
+    row.conversationStep === "NONE"
+  ) {
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text: "There is no open verification question for this holder. When a stock check arrives, choose a button and follow the questions.",
+    });
+    return;
+  }
+
+  if (await rejectExpiredIfNeededTx(tx, row, now)) {
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text: "This verification request has expired.",
+    });
     return;
   }
 
   if (!row.inventoryItem || row.inventoryItem.holderId !== link.holderId) {
-    await db.verificationRequest.update({
+    await tx.verificationRequest.update({
       where: { id: row.id },
       data: {
         conversationStep: "NONE",
@@ -920,7 +1034,11 @@ async function handleMessage(
         conversationUpdatedAt: now,
       },
     });
-    await safeSend(config, update.chatId, "This stock record is no longer available. Request assistance instead.");
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text: "This stock record is no longer available. Request assistance instead.",
+    });
     return;
   }
 
@@ -930,14 +1048,14 @@ async function handleMessage(
       designation.length < 1 ||
       normalizeDesignation(designation) !== normalizeDesignation(row.inventoryItem.designation)
     ) {
-      await safeSend(
-        config,
-        update.chatId,
-        `That designation does not match this stock record (${row.inventoryItem.designation}). Reply with the designation on the part, or choose Need assistance from the original message.`,
-      );
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: `That designation does not match this stock record (${row.inventoryItem.designation}). Reply with the designation on the part, or choose Need assistance from the original message.`,
+      });
       return;
     }
-    await db.verificationRequest.update({
+    await tx.verificationRequest.update({
       where: { id: row.id, status: "PENDING" },
       data: {
         draftDesignation: designation,
@@ -946,23 +1064,32 @@ async function handleMessage(
       },
     });
     const action = row.conversationAction === "PARTIAL" ? "PARTIAL" : "CONFIRM";
-    await safeSend(
-      config,
-      update.chatId,
-      action === "PARTIAL"
-        ? `Step 2 of 4: Enter the available quantity in pieces. Partial availability must be a whole number less than ${row.requestedQuantity} pcs.`
-        : `Step 2 of 4: Enter the available quantity in pieces. Confirm available must be a whole number of at least ${row.requestedQuantity} pcs.`,
-    );
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text:
+        action === "PARTIAL"
+          ? `Step 2 of 4: Enter the available quantity in pieces. Partial availability must be a whole number less than ${row.requestedQuantity} pcs.`
+          : `Step 2 of 4: Enter the available quantity in pieces. Confirm available must be a whole number of at least ${row.requestedQuantity} pcs.`,
+    });
     return;
   }
 
   if (row.conversationStep === "AWAITING_QUANTITY") {
     if (row.conversationAction === null) {
-      await safeSend(config, update.chatId, "Start again from the verification message.");
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "Start again from the verification message.",
+      });
       return;
     }
     if (!/^\d{1,6}$/.test(text)) {
-      await safeSend(config, update.chatId, "Enter a whole number of pieces, for example 3.");
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "Enter a whole number of pieces, for example 3.",
+      });
       return;
     }
     const quantity = Number(text);
@@ -975,10 +1102,14 @@ async function handleMessage(
       reservedQuantity: row.inventoryItem.reservedQuantity,
     });
     if (error) {
-      await safeSend(config, update.chatId, error);
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: error,
+      });
       return;
     }
-    await db.verificationRequest.update({
+    await tx.verificationRequest.update({
       where: { id: row.id, status: "PENDING" },
       data: {
         draftQuantity: quantity,
@@ -986,33 +1117,40 @@ async function handleMessage(
         conversationUpdatedAt: now,
       },
     });
-    await safeSend(
-      config,
-      update.chatId,
-      "Step 3 of 4: Choose the condition of the part you inspected.",
-      { inline_keyboard: buildConditionKeyboard(row.id) },
-    );
+    replies.push({
+      kind: "message",
+      chatId: update.chatId,
+      text: "Step 3 of 4: Choose the condition of the part you inspected.",
+      replyMarkup: { inline_keyboard: buildConditionKeyboard(row.id) },
+    });
     return;
   }
 
   if (row.conversationStep === "AWAITING_CONDITION") {
     const match = /^(new|used|damaged|unknown)$/i.exec(text);
     if (!match) {
-      await safeSend(
-        config,
-        update.chatId,
-        "Choose the condition with the buttons: New, Used, Damaged or Unknown, or type one of those words.",
-      );
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "Choose the condition with the buttons: New, Used, Damaged or Unknown, or type one of those words.",
+      });
       return;
     }
     const condition = match[1].toUpperCase() as "NEW" | "USED" | "DAMAGED" | "UNKNOWN";
-    const result = await applyCondition(db, config, link, row.id, condition, now);
+    const result = await applyConditionTx(
+      tx,
+      link,
+      row,
+      condition,
+      now,
+      replies,
+    );
     if (result !== "ok") {
-      await safeSend(
-        config,
-        update.chatId,
-        "This verification is no longer waiting for a condition. Start again from the verification message or request assistance.",
-      );
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "This verification is no longer waiting for a condition. Start again from the verification message or request assistance.",
+      });
     }
     return;
   }
@@ -1022,17 +1160,260 @@ async function handleMessage(
     let note: string | null = null;
     if (!skip) {
       if (text.length > 500) {
-        await safeSend(
-          config,
-          update.chatId,
-          "The note is too long. Send 500 characters or fewer, or press Skip note.",
-        );
+        replies.push({
+          kind: "message",
+          chatId: update.chatId,
+          text: "The note is too long. Send 500 characters or fewer, or press Skip note.",
+        });
         return;
       }
       note = text;
     }
-    await finalizeFromDraft(db, config, link, row, note, now);
+    await finalizeFromDraftTx(tx, link, row, note, now, replies);
   }
+}
+
+export type WebhookDeliveryOptions = {
+  now?: Date;
+  staleProcessingMs?: number;
+  onAfterReceipt?: (recordId: string) => void | Promise<void>;
+  onAfterClaim?: (recordId: string, attempt: number) => void | Promise<void>;
+  onBeforeTxCommit?: (tx: Prisma.TransactionClient) => void | Promise<void>;
+};
+
+export type WebhookDeliveryResult =
+  | { kind: "processed"; duplicate: false; attempts: number }
+  | { kind: "duplicate"; duplicate: true; status: "PROCESSED" | "IGNORED" }
+  | { kind: "in_progress"; duplicate: true; attempts: number }
+  | { kind: "rate_limited"; duplicate: false }
+  | { kind: "failed"; duplicate: false; attempts: number; errorName: string };
+
+/**
+ * Crash-safe, transactionally idempotent Telegram webhook delivery:
+ *
+ * 1. Persist `RECEIVED` idempotently (with per-chat rate-limit -> `IGNORED`).
+ * 2. Acquire row lock (`FOR UPDATE`) on `TelegramUpdate`, returning `duplicate`
+ *    for `PROCESSED`/`IGNORED`, `in_progress` for active non-stale `PROCESSING`,
+ *    or claiming `RECEIVED`/`FAILED`/stale-`PROCESSING` with incremented `attempts`.
+ * 3. Run all business writes + fenced `TelegramUpdate -> PROCESSED` update in a
+ *    single database transaction, rolling back cleanly and marking `FAILED` on error.
+ * 4. Dispatch outbound Telegram replies only after the transaction commits.
+ */
+export async function deliverTelegramWebhookUpdate(
+  db: PrismaClient,
+  parsed: ParsedTelegramUpdate,
+  config: TelegramConfig,
+  options?: WebhookDeliveryOptions,
+): Promise<WebhookDeliveryResult> {
+  const now = options?.now ?? new Date();
+  const staleProcessingMs =
+    options?.staleProcessingMs ?? DEFAULT_TELEGRAM_PROCESSING_LEASE_MS;
+  const chatId = parsed.kind === "other" ? parsed.chatId : parsed.chatId || null;
+  const telegramUserId =
+    parsed.kind === "other" ? parsed.personId : parsed.person.id;
+
+  const receipt = await db.$transaction(
+    async (tx) => {
+      const candidateId = randomUUID();
+      const inserted = await tx.$queryRaw<Array<{ id: string }>>`
+        INSERT INTO "TelegramUpdate" (
+          "id", "updateId", "kind", "chatId", "telegramUserId",
+          "status", "attempts", "receivedAt"
+        )
+        VALUES (
+          ${candidateId},
+          ${BigInt(parsed.updateId)},
+          ${parsed.kind},
+          ${chatId},
+          ${telegramUserId},
+          'RECEIVED',
+          0,
+          ${now}
+        )
+        ON CONFLICT ("updateId") DO NOTHING
+        RETURNING "id"
+      `;
+
+      if (inserted.length === 1 && chatId) {
+        const since = new Date(now.getTime() - 60 * 1000);
+        const recent = await tx.telegramUpdate.count({
+          where: { chatId, receivedAt: { gte: since } },
+        });
+        if (recent > config.maxUpdatesPerMinute) {
+          await tx.telegramUpdate.update({
+            where: { id: inserted[0].id },
+            data: {
+              status: "IGNORED",
+              errorMessage: "Rate limit exceeded.",
+              processedAt: now,
+            },
+          });
+          return { rateLimited: true as const, recordId: inserted[0].id };
+        }
+      }
+
+      return {
+        rateLimited: false as const,
+        recordId: inserted[0]?.id ?? null,
+      };
+    },
+    { timeout: 15_000, maxWait: 10_000 },
+  );
+
+  if (receipt.rateLimited) {
+    return { kind: "rate_limited", duplicate: false };
+  }
+
+  if (receipt.recordId && options?.onAfterReceipt) {
+    await options.onAfterReceipt(receipt.recordId);
+  }
+
+  const claim = await db.$transaction(
+    async (tx) => {
+      const rows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          status: string;
+          attempts: number;
+          processingStartedAt: Date | null;
+        }>
+      >`
+        SELECT "id", "status", "attempts", "processingStartedAt"
+        FROM "TelegramUpdate"
+        WHERE "updateId" = ${BigInt(parsed.updateId)}
+        FOR UPDATE
+      `;
+      const row = rows[0];
+      if (!row) {
+        throw new Error("TelegramUpdate missing after receipt.");
+      }
+
+      if (row.status === "PROCESSED" || row.status === "IGNORED") {
+        return {
+          action: "duplicate" as const,
+          status: row.status as "PROCESSED" | "IGNORED",
+        };
+      }
+
+      if (row.status === "PROCESSING") {
+        const leaseActive =
+          row.processingStartedAt !== null &&
+          row.processingStartedAt.getTime() + staleProcessingMs > now.getTime();
+        if (leaseActive) {
+          return {
+            action: "in_progress" as const,
+            attempts: row.attempts,
+          };
+        }
+      }
+
+      const nextAttempt = row.attempts + 1;
+      await tx.telegramUpdate.update({
+        where: { id: row.id },
+        data: {
+          status: "PROCESSING",
+          processingStartedAt: now,
+          attempts: nextAttempt,
+          errorMessage: null,
+        },
+      });
+
+      return {
+        action: "claimed" as const,
+        recordId: row.id,
+        attempt: nextAttempt,
+      };
+    },
+    { timeout: 15_000, maxWait: 10_000 },
+  );
+
+  if (claim.action === "duplicate") {
+    return { kind: "duplicate", duplicate: true, status: claim.status };
+  }
+  if (claim.action === "in_progress") {
+    return {
+      kind: "in_progress",
+      duplicate: true,
+      attempts: claim.attempts,
+    };
+  }
+
+  if (options?.onAfterClaim) {
+    await options.onAfterClaim(claim.recordId, claim.attempt);
+  }
+
+  let replies: QueuedReply[] = [];
+  try {
+    await db.$transaction(
+      async (tx) => {
+        replies = [];
+        if (parsed.kind === "message") {
+          await handleMessageTx(tx, parsed, now, replies);
+        } else if (parsed.kind === "callback_query") {
+          await handleCallbackTx(tx, parsed, now, replies);
+        }
+
+        if (options?.onBeforeTxCommit) {
+          await options.onBeforeTxCommit(tx);
+        }
+
+        const finished = await tx.telegramUpdate.updateMany({
+          where: {
+            id: claim.recordId,
+            status: "PROCESSING",
+            attempts: claim.attempt,
+          },
+          data: {
+            status: "PROCESSED",
+            processedAt: now,
+            errorMessage: null,
+          },
+        });
+        if (finished.count !== 1) {
+          throw new TelegramClaimLostError();
+        }
+      },
+      { timeout: 15_000, maxWait: 10_000 },
+    );
+  } catch (error) {
+    if (error instanceof TelegramClaimLostError) {
+      return {
+        kind: "in_progress",
+        duplicate: true,
+        attempts: claim.attempt,
+      };
+    }
+
+    const safeName = error instanceof Error ? error.name : "UnknownError";
+    await db.telegramUpdate
+      .updateMany({
+        where: {
+          id: claim.recordId,
+          status: "PROCESSING",
+          attempts: claim.attempt,
+        },
+        data: {
+          status: "FAILED",
+          errorMessage: safeName.slice(0, 80),
+        },
+      })
+      .catch(() => undefined);
+
+    console.error(`[telegram] webhook processing failed: ${safeName}`);
+    return {
+      kind: "failed",
+      duplicate: false,
+      attempts: claim.attempt,
+      errorName: safeName,
+    };
+  }
+
+  await dispatchReplies(config, replies);
+  return {
+    kind: "processed",
+    duplicate: false,
+    attempts: claim.attempt,
+  };
 }
 
 export async function processTelegramUpdate(
@@ -1040,13 +1421,20 @@ export async function processTelegramUpdate(
   update: ParsedTelegramUpdate,
   config: TelegramConfig,
 ): Promise<void> {
-  if (update.kind === "message") {
-    await handleMessage(db, config, update);
-    return;
-  }
-  if (update.kind === "callback_query") {
-    await handleCallback(db, config, update);
-  }
+  const now = new Date();
+  let replies: QueuedReply[] = [];
+  await db.$transaction(
+    async (tx) => {
+      replies = [];
+      if (update.kind === "message") {
+        await handleMessageTx(tx, update, now, replies);
+      } else if (update.kind === "callback_query") {
+        await handleCallbackTx(tx, update, now, replies);
+      }
+    },
+    { timeout: 15_000, maxWait: 10_000 },
+  );
+  await dispatchReplies(config, replies);
 }
 
 // Re-export helpers used by tests.

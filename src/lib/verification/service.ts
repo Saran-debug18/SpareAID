@@ -393,252 +393,285 @@ export class VerificationAnswerError extends Error {
   }
 }
 
+export type FinalizeVerificationOutcome =
+  | { ok: true; verification: VerificationRequestWithRelations }
+  | {
+      ok: false;
+      reason: VerificationAnswerError["reason"];
+      message: string;
+    };
+
+/**
+ * Execute verification response finalization inside an existing database
+ * transaction so Telegram webhook update completion, verification response,
+ * inventory update, and audit logs commit or roll back atomically.
+ */
+export async function finalizeVerificationResponseTx(
+  tx: Prisma.TransactionClient,
+  input: FinalizeResponseInput,
+): Promise<FinalizeVerificationOutcome> {
+  const now = input.now ?? new Date();
+
+  await tx.$queryRaw`
+    SELECT "id" FROM "VerificationRequest" WHERE "id" = ${input.verificationRequestId} FOR UPDATE
+  `;
+
+  const row = await tx.verificationRequest.findUnique({
+    where: { id: input.verificationRequestId },
+    include: {
+      inventoryItem: true,
+      request: { select: { reference: true, designation: true } },
+      holder: { select: { id: true, code: true, name: true } },
+    },
+  });
+  if (!row) {
+    return { ok: false, reason: "NOT_FOUND", message: "Verification request not found." };
+  }
+  // Holder-level authorization: the linked chat must own this request.
+  if (row.holderId !== input.link.holderId) {
+    return {
+      ok: false,
+      reason: "FORBIDDEN",
+      message: "This Telegram account is not linked to the holder for this request.",
+    };
+  }
+  if (row.status !== "PENDING") {
+    return {
+      ok: false,
+      reason:
+        row.status === "CONFIRMED" ||
+        row.status === "PARTIALLY_AVAILABLE" ||
+        row.status === "UNAVAILABLE" ||
+        row.status === "NEEDS_CLARIFICATION"
+          ? "ALREADY_ANSWERED"
+          : "NOT_PENDING",
+      message: "This verification request is already closed.",
+    };
+  }
+  if (row.expiresAt.getTime() <= now.getTime()) {
+    await tx.verificationRequest.update({
+      where: { id: row.id },
+      data: {
+        status: "TIMED_OUT",
+        conversationStep: "NONE",
+        conversationAction: null,
+        conversationUpdatedAt: now,
+      },
+    });
+    await tx.auditLog.create({
+      data: {
+        action: "verification.expired",
+        entityType: "VerificationRequest",
+        entityId: row.id,
+        actorId: null,
+        summary: `Verification request ${row.reference} expired before a holder answer.`,
+        metadata: {
+          reference: row.reference,
+          requestId: row.requestId,
+          holderId: row.holderId,
+          inventoryItemId: row.inventoryItemId,
+          expiresAt: row.expiresAt.toISOString(),
+        },
+      },
+    });
+    return {
+      ok: false,
+      reason: "EXPIRED",
+      message: "This verification request has expired. No stock was changed.",
+    };
+  }
+
+  let item = row.inventoryItem;
+  if (item) {
+    // Serialize against concurrent reservations and expire overdue holds first
+    // so Telegram confirmation never violates reservedQuantity <= confirmedQuantity.
+    await tx.$queryRaw`
+      SELECT "id" FROM "InventoryItem" WHERE "id" = ${item.id} FOR UPDATE
+    `;
+    if (item.reservedQuantity > 0) {
+      await expireOverdueReservationsForItemTx(tx, item.id, now);
+    }
+    item = await tx.inventoryItem.findUnique({ where: { id: item.id } });
+  }
+
+  const quantity =
+    input.outcome === "UNAVAILABLE"
+      ? 0
+      : input.outcome === "NEEDS_CLARIFICATION"
+        ? null
+        : input.confirmedQuantity ?? null;
+
+  if (
+    (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") &&
+    (quantity === null || !item)
+  ) {
+    return {
+      ok: false,
+      reason: "NOT_PENDING",
+      message: "A confirmation needs a stock record and quantity.",
+    };
+  }
+
+  if (input.outcome === "UNAVAILABLE" && item && item.reservedQuantity > 0) {
+    return {
+      ok: false,
+      reason: "NOT_PENDING",
+      message: "This stock has active reservations. Contact the coordinator for assistance.",
+    };
+  }
+
+  if (
+    (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") &&
+    item &&
+    quantity !== null &&
+    quantity < item.reservedQuantity
+  ) {
+    return {
+      ok: false,
+      reason: "NOT_PENDING",
+      message: `Reported quantity (${quantity} pcs) cannot be lower than active reservations (${item.reservedQuantity} pcs).`,
+    };
+  }
+
+  const verifiedBy = formatTelegramIdentity(input.link);
+  const status = input.outcome;
+
+  await tx.verificationRequest.update({
+    where: { id: row.id },
+    data: {
+      status,
+      confirmedDesignation: input.confirmedDesignation ?? null,
+      confirmedQuantity: quantity,
+      confirmedCondition: input.confirmedCondition ?? null,
+      responseNote: input.note ?? null,
+      responseSource: "telegram",
+      respondedAt: now,
+      conversationStep: "NONE",
+      conversationAction: null,
+      draftDesignation: null,
+      draftQuantity: null,
+      draftCondition: null,
+      conversationUpdatedAt: now,
+    },
+  });
+
+  await tx.verificationResponse.create({
+    data: {
+      verificationRequestId: row.id,
+      holderId: row.holderId,
+      inventoryItemId: row.inventoryItemId,
+      telegramAccountLinkId: input.link.id,
+      outcome: input.outcome,
+      confirmedDesignation: input.confirmedDesignation ?? null,
+      confirmedQuantity: quantity,
+      confirmedCondition: input.confirmedCondition ?? null,
+      note: input.note ?? null,
+      source: "telegram",
+      responderTelegramUserId: input.link.telegramUserId,
+      responderTelegramChatId: input.link.telegramChatId,
+      respondedAt: now,
+    },
+  });
+
+  let inventoryUpdated = false;
+  if (item) {
+    if (
+      input.outcome === "CONFIRMED" ||
+      input.outcome === "PARTIALLY_AVAILABLE" ||
+      input.outcome === "UNAVAILABLE"
+    ) {
+      // Holder-confirmed stock. reservedQuantity is deliberately untouched:
+      // Telegram never reserves or releases stock.
+      const verifiedQty =
+        input.outcome === "UNAVAILABLE" ? 0 : (quantity ?? 0);
+      await tx.inventoryItem.update({
+        where: { id: item.id },
+        data: {
+          confirmedQuantity: verifiedQty,
+          physicallyVerifiedQuantity: verifiedQty,
+          lastVerifiedAt: now,
+          lastVerifiedBy: verifiedBy,
+        },
+      });
+      inventoryUpdated = true;
+    }
+  }
+
+  await tx.auditLog.create({
+    data: {
+      action: "verification.responded",
+      entityType: "VerificationRequest",
+      entityId: row.id,
+      actorId: null,
+      summary: `Holder ${row.holder.code} answered verification ${row.reference} via Telegram: ${input.outcome}.`,
+      metadata: {
+        verificationRequestId: row.id,
+        reference: row.reference,
+        requestId: row.requestId,
+        holderId: row.holderId,
+        inventoryItemId: row.inventoryItemId,
+        telegramAccountLinkId: input.link.id,
+        telegramUserId: input.link.telegramUserId,
+        telegramChatId: input.link.telegramChatId,
+        outcome: input.outcome,
+        confirmedDesignation: input.confirmedDesignation ?? null,
+        confirmedQuantity: quantity,
+        confirmedCondition: input.confirmedCondition ?? null,
+        note: input.note ?? null,
+        source: "telegram",
+        respondedAt: now.toISOString(),
+      },
+    },
+  });
+
+  if (inventoryUpdated && item) {
+    await tx.auditLog.create({
+      data: {
+        action: "inventory.telegram.verified",
+        entityType: "InventoryItem",
+        entityId: item.id,
+        actorId: null,
+        summary: `Holder ${row.holder.code} reported stock for ${item.designation} via Telegram.`,
+        metadata: {
+          inventoryItemId: item.id,
+          verificationRequestId: row.id,
+          reference: row.reference,
+          requestId: row.requestId,
+          holderId: row.holderId,
+          telegramAccountLinkId: input.link.id,
+          outcome: input.outcome,
+          confirmedQuantity: quantity,
+          confirmedCondition: input.confirmedCondition ?? null,
+          lastVerifiedAt: now.toISOString(),
+          lastVerifiedBy: verifiedBy,
+          reservedQuantity: item.reservedQuantity,
+          source: "telegram",
+          note: "Holder-reported stock. Not genuine-product verification, not interchangeability and not a reservation.",
+        },
+      },
+    });
+  }
+
+  const updated = await tx.verificationRequest.findUniqueOrThrow({
+    where: { id: row.id },
+    include: verificationInclude,
+  });
+
+  return { ok: true, verification: updated };
+}
+
 export async function finalizeVerificationResponse(
   db: PrismaClient,
   input: FinalizeResponseInput,
 ): Promise<VerificationRequestWithRelations> {
-  const now = input.now ?? new Date();
-
   try {
-    return await db.$transaction(async (tx) => {
-      await tx.$queryRaw`
-        SELECT "id" FROM "VerificationRequest" WHERE "id" = ${input.verificationRequestId} FOR UPDATE
-      `;
-
-      const row = await tx.verificationRequest.findUnique({
-        where: { id: input.verificationRequestId },
-        include: {
-          inventoryItem: true,
-          request: { select: { reference: true, designation: true } },
-          holder: { select: { id: true, code: true, name: true } },
-        },
-      });
-      if (!row) {
-        throw new VerificationAnswerError("NOT_FOUND", "Verification request not found.");
-      }
-      // Holder-level authorization: the linked chat must own this request.
-      if (row.holderId !== input.link.holderId) {
-        throw new VerificationAnswerError(
-          "FORBIDDEN",
-          "This Telegram account is not linked to the holder for this request.",
-        );
-      }
-      if (row.status !== "PENDING") {
-        throw new VerificationAnswerError(
-          row.status === "CONFIRMED" ||
-            row.status === "PARTIALLY_AVAILABLE" ||
-            row.status === "UNAVAILABLE" ||
-            row.status === "NEEDS_CLARIFICATION"
-            ? "ALREADY_ANSWERED"
-            : "NOT_PENDING",
-          "This verification request is already closed.",
-        );
-      }
-      if (row.expiresAt.getTime() <= now.getTime()) {
-        await tx.verificationRequest.update({
-          where: { id: row.id },
-          data: {
-            status: "TIMED_OUT",
-            conversationStep: "NONE",
-            conversationAction: null,
-            conversationUpdatedAt: now,
-          },
-        });
-        await tx.auditLog.create({
-          data: {
-            action: "verification.expired",
-            entityType: "VerificationRequest",
-            entityId: row.id,
-            actorId: null,
-            summary: `Verification request ${row.reference} expired before a holder answer.`,
-            metadata: {
-              reference: row.reference,
-              requestId: row.requestId,
-              holderId: row.holderId,
-              inventoryItemId: row.inventoryItemId,
-              expiresAt: row.expiresAt.toISOString(),
-            },
-          },
-        });
-        throw new VerificationAnswerError(
-          "EXPIRED",
-          "This verification request has expired. No stock was changed.",
-        );
-      }
-
-      let item = row.inventoryItem;
-      if (item) {
-        // Serialize against concurrent reservations and expire overdue holds first
-        // so Telegram confirmation never violates reservedQuantity <= confirmedQuantity.
-        await tx.$queryRaw`
-          SELECT "id" FROM "InventoryItem" WHERE "id" = ${item.id} FOR UPDATE
-        `;
-        if (item.reservedQuantity > 0) {
-          await expireOverdueReservationsForItemTx(tx, item.id, now);
-        }
-        item = await tx.inventoryItem.findUnique({ where: { id: item.id } });
-      }
-
-      const quantity =
-        input.outcome === "UNAVAILABLE"
-          ? 0
-          : input.outcome === "NEEDS_CLARIFICATION"
-            ? null
-            : input.confirmedQuantity ?? null;
-
-      if (
-        (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") &&
-        (quantity === null || !item)
-      ) {
-        throw new VerificationAnswerError(
-          "NOT_PENDING",
-          "A confirmation needs a stock record and quantity.",
-        );
-      }
-
-      if (input.outcome === "UNAVAILABLE" && item && item.reservedQuantity > 0) {
-        throw new VerificationAnswerError(
-          "NOT_PENDING",
-          "This stock has active reservations. Contact the coordinator for assistance.",
-        );
-      }
-
-      if (
-        (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") &&
-        item &&
-        quantity !== null &&
-        quantity < item.reservedQuantity
-      ) {
-        throw new VerificationAnswerError(
-          "NOT_PENDING",
-          `Reported quantity (${quantity} pcs) cannot be lower than active reservations (${item.reservedQuantity} pcs).`,
-        );
-      }
-
-      const verifiedBy = formatTelegramIdentity(input.link);
-      const status = input.outcome;
-
-      await tx.verificationRequest.update({
-        where: { id: row.id },
-        data: {
-          status,
-          confirmedDesignation: input.confirmedDesignation ?? null,
-          confirmedQuantity: quantity,
-          confirmedCondition: input.confirmedCondition ?? null,
-          responseNote: input.note ?? null,
-          responseSource: "telegram",
-          respondedAt: now,
-          conversationStep: "NONE",
-          conversationAction: null,
-          draftDesignation: null,
-          draftQuantity: null,
-          draftCondition: null,
-          conversationUpdatedAt: now,
-        },
-      });
-
-      await tx.verificationResponse.create({
-        data: {
-          verificationRequestId: row.id,
-          holderId: row.holderId,
-          inventoryItemId: row.inventoryItemId,
-          telegramAccountLinkId: input.link.id,
-          outcome: input.outcome,
-          confirmedDesignation: input.confirmedDesignation ?? null,
-          confirmedQuantity: quantity,
-          confirmedCondition: input.confirmedCondition ?? null,
-          note: input.note ?? null,
-          source: "telegram",
-          responderTelegramUserId: input.link.telegramUserId,
-          responderTelegramChatId: input.link.telegramChatId,
-          respondedAt: now,
-        },
-      });
-
-      let inventoryUpdated = false;
-      if (item) {
-        if (
-          input.outcome === "CONFIRMED" ||
-          input.outcome === "PARTIALLY_AVAILABLE" ||
-          input.outcome === "UNAVAILABLE"
-        ) {
-          // Holder-confirmed stock. reservedQuantity is deliberately untouched:
-          // Telegram never reserves or releases stock.
-          const verifiedQty =
-            input.outcome === "UNAVAILABLE" ? 0 : (quantity ?? 0);
-          await tx.inventoryItem.update({
-            where: { id: item.id },
-            data: {
-              confirmedQuantity: verifiedQty,
-              physicallyVerifiedQuantity: verifiedQty,
-              lastVerifiedAt: now,
-              lastVerifiedBy: verifiedBy,
-            },
-          });
-          inventoryUpdated = true;
-        }
-      }
-
-      await tx.auditLog.create({
-        data: {
-          action: "verification.responded",
-          entityType: "VerificationRequest",
-          entityId: row.id,
-          actorId: null,
-          summary: `Holder ${row.holder.code} answered verification ${row.reference} via Telegram: ${input.outcome}.`,
-          metadata: {
-            verificationRequestId: row.id,
-            reference: row.reference,
-            requestId: row.requestId,
-            holderId: row.holderId,
-            inventoryItemId: row.inventoryItemId,
-            telegramAccountLinkId: input.link.id,
-            telegramUserId: input.link.telegramUserId,
-            telegramChatId: input.link.telegramChatId,
-            outcome: input.outcome,
-            confirmedDesignation: input.confirmedDesignation ?? null,
-            confirmedQuantity: quantity,
-            confirmedCondition: input.confirmedCondition ?? null,
-            note: input.note ?? null,
-            source: "telegram",
-            respondedAt: now.toISOString(),
-          },
-        },
-      });
-
-      if (inventoryUpdated && item) {
-        await tx.auditLog.create({
-          data: {
-            action: "inventory.telegram.verified",
-            entityType: "InventoryItem",
-            entityId: item.id,
-            actorId: null,
-            summary: `Holder ${row.holder.code} reported stock for ${item.designation} via Telegram.`,
-            metadata: {
-              inventoryItemId: item.id,
-              verificationRequestId: row.id,
-              reference: row.reference,
-              requestId: row.requestId,
-              holderId: row.holderId,
-              telegramAccountLinkId: input.link.id,
-              outcome: input.outcome,
-              confirmedQuantity: quantity,
-              confirmedCondition: input.confirmedCondition ?? null,
-              lastVerifiedAt: now.toISOString(),
-              lastVerifiedBy: verifiedBy,
-              reservedQuantity: item.reservedQuantity,
-              source: "telegram",
-              note: "Holder-reported stock. Not genuine-product verification, not interchangeability and not a reservation.",
-            },
-          },
-        });
-      }
-
-      return tx.verificationRequest.findUniqueOrThrow({
-        where: { id: row.id },
-        include: verificationInclude,
-      });
-    });
+    const outcome = await db.$transaction((tx) =>
+      finalizeVerificationResponseTx(tx, input),
+    );
+    if (!outcome.ok) {
+      throw new VerificationAnswerError(outcome.reason, outcome.message);
+    }
+    return outcome.verification;
   } catch (error) {
     if (error instanceof VerificationAnswerError) throw error;
     if (

@@ -274,6 +274,7 @@ after(async () => {
       where: {
         OR: [
           { entityType: "VerificationRequest", entityId: { in: created.verificationIds } },
+          { entityType: "InventoryItem", entityId: { in: created.inventoryIds } },
           { entityType: "Holder", entityId: { in: created.holderIds } },
         ],
       },
@@ -497,5 +498,178 @@ describe("Telegram verification response", () => {
         String(call.body?.text ?? "").includes("physical stock check"),
     );
     assert.equal(outboundChecks.length, 1);
+  });
+});
+
+describe("Telegram webhook HTTP crash recovery and concurrency", () => {
+  async function seedDraftVerification(tag, reserved = 1) {
+    const inv = await db.inventoryItem.create({
+      data: {
+        holderId: created.holderIds[0],
+        designation: `6206-2RS-${tag}`,
+        normalizedDesignation: `6206-2RS-${tag}`,
+        manufacturer: "SKF",
+        recordedQuantity: 8,
+        confirmedQuantity: 4,
+        reservedQuantity: reserved,
+      },
+    });
+    created.inventoryIds.push(inv.id);
+
+    const reqRow = await db.spareRequest.create({
+      data: {
+        reference: `SR-HT-${tag}-${RUN}`.slice(0, 32),
+        requesterId: engineer.user.id,
+        designation: `6206-2RS-${tag}`,
+        normalizedDesignation: `6206-2RS-${tag}`,
+        quantity: 3,
+        urgency: "PLANNED_MAINTENANCE",
+      },
+    });
+    created.requestIds.push(reqRow.id);
+
+    const ver = await db.verificationRequest.create({
+      data: {
+        reference: `VR-HT-${tag}-${RUN}`.slice(0, 32),
+        requestId: reqRow.id,
+        holderId: created.holderIds[0],
+        inventoryItemId: inv.id,
+        status: "PENDING",
+        requestedQuantity: 3,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        conversationStep: "AWAITING_NOTE",
+        conversationAction: "CONFIRM",
+        draftDesignation: `6206-2RS-${tag}`,
+        draftQuantity: 7,
+        draftCondition: "NEW",
+        conversationUpdatedAt: new Date(),
+      },
+    });
+    created.verificationIds.push(ver.id);
+    return { inv, ver };
+  }
+
+  it("processes a retried update left in RECEIVED after a crash after receipt", async () => {
+    const { inv, ver } = await seedDraftVerification("R1", 2);
+    const updateId = UPDATE_START + 200;
+
+    await db.telegramUpdate.create({
+      data: {
+        updateId: BigInt(updateId),
+        kind: "callback_query",
+        chatId: String(chatId),
+        telegramUserId,
+        status: "RECEIVED",
+        attempts: 0,
+      },
+    });
+
+    const retry = await webhook(callbackUpdate(updateId, `vn:${ver.id}`));
+    assert.equal(retry.status, 200, retry.text);
+    assert.equal(retry.body.data.processed, true, retry.text);
+    assert.equal(retry.body.data.status, "PROCESSED", retry.text);
+    assert.equal(retry.body.data.attempts, 1, retry.text);
+
+    const updated = await db.inventoryItem.findUnique({ where: { id: inv.id } });
+    assert.equal(updated?.confirmedQuantity, 7);
+    assert.equal(updated?.reservedQuantity, 2);
+    assert.equal(
+      await db.verificationResponse.count({ where: { verificationRequestId: ver.id } }),
+      1,
+    );
+  });
+
+  it("retries FAILED updates and recovers cleanly while blocking active PROCESSING (409) and reclaiming stale PROCESSING", async () => {
+    const { ver: failedVer } = await seedDraftVerification("F1", 1);
+    const failedUpdateId = UPDATE_START + 201;
+
+    await db.telegramUpdate.create({
+      data: {
+        updateId: BigInt(failedUpdateId),
+        kind: "callback_query",
+        chatId: String(chatId),
+        telegramUserId,
+        status: "FAILED",
+        attempts: 1,
+        errorMessage: "SimulatedPreviousFailure",
+      },
+    });
+
+    const failedRetry = await webhook(callbackUpdate(failedUpdateId, `vn:${failedVer.id}`));
+    assert.equal(failedRetry.status, 200, failedRetry.text);
+    assert.equal(failedRetry.body.data.processed, true, failedRetry.text);
+    assert.equal(failedRetry.body.data.attempts, 2, failedRetry.text);
+
+    // Active non-stale PROCESSING must return 409 CONFLICT (never false 200 ok).
+    const activeUpdateId = UPDATE_START + 202;
+    await db.telegramUpdate.create({
+      data: {
+        updateId: BigInt(activeUpdateId),
+        kind: "callback_query",
+        chatId: String(chatId),
+        telegramUserId,
+        status: "PROCESSING",
+        attempts: 1,
+        processingStartedAt: new Date(),
+      },
+    });
+
+    const inProgress = await webhook(callbackUpdate(activeUpdateId, `vn:${failedVer.id}`));
+    assert.equal(inProgress.status, 409, inProgress.text);
+    assert.equal(inProgress.body.error.code, "CONFLICT", inProgress.text);
+
+    // Stale PROCESSING (2 minutes old) is reclaimed cleanly and processed once.
+    const { ver: staleVer } = await seedDraftVerification("ST1", 1);
+    const staleUpdateId = UPDATE_START + 203;
+    await db.telegramUpdate.create({
+      data: {
+        updateId: BigInt(staleUpdateId),
+        kind: "callback_query",
+        chatId: String(chatId),
+        telegramUserId,
+        status: "PROCESSING",
+        attempts: 1,
+        processingStartedAt: new Date(Date.now() - 120_000),
+      },
+    });
+
+    const staleRetry = await webhook(callbackUpdate(staleUpdateId, `vn:${staleVer.id}`));
+    assert.equal(staleRetry.status, 200, staleRetry.text);
+    assert.equal(staleRetry.body.data.processed, true, staleRetry.text);
+    assert.equal(staleRetry.body.data.attempts, 2, staleRetry.text);
+    assert.equal(
+      await db.verificationResponse.count({ where: { verificationRequestId: staleVer.id } }),
+      1,
+    );
+  });
+
+  it("handles concurrent HTTP deliveries of the same update_id without double side effects", async () => {
+    const { inv, ver } = await seedDraftVerification("CC1", 2);
+    const concurrentUpdateId = UPDATE_START + 204;
+
+    const [a, b] = await Promise.all([
+      webhook(callbackUpdate(concurrentUpdateId, `vn:${ver.id}`)),
+      webhook(callbackUpdate(concurrentUpdateId, `vn:${ver.id}`)),
+    ]);
+
+    const responses = [a, b];
+    const processedCount = responses.filter(
+      (r) => r.status === 200 && r.body.data?.processed === true,
+    ).length;
+    const blockedCount = responses.filter(
+      (r) =>
+        r.status === 409 ||
+        (r.status === 200 && r.body.data?.duplicate === true && r.body.data?.processed === false),
+    ).length;
+
+    assert.equal(processedCount, 1, JSON.stringify(responses.map((r) => ({ status: r.status, body: r.body }))));
+    assert.equal(blockedCount, 1, JSON.stringify(responses.map((r) => ({ status: r.status, body: r.body }))));
+    assert.equal(
+      await db.verificationResponse.count({ where: { verificationRequestId: ver.id } }),
+      1,
+    );
+    const updated = await db.inventoryItem.findUnique({ where: { id: inv.id } });
+    assert.equal(updated?.confirmedQuantity, 7);
+    assert.equal(updated?.reservedQuantity, 2);
   });
 });
