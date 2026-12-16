@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { after } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { requireImportHolder, importErrorResponse } from "~/lib/import/route-helpers";
 import { getImportLimits, IMPORT_MAX_MULTIPART_OVERHEAD_BYTES } from "~/lib/import/config";
@@ -27,6 +28,7 @@ import { apiFailure, apiSuccess } from "~/lib/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 const uploaderSelect = {
   select: { id: true, name: true, email: true },
@@ -230,9 +232,9 @@ export async function POST(request: Request) {
       return created;
     });
 
-    // Do not hold the HTTP request open while Groq runs. The batch moves to
-    // REVIEW or FAILED in the background and is polled by the review screen.
-    void runImportProcessing(batch.id);
+    // Do not hold the HTTP request open while Groq runs. Use Next.js `after()`
+    // so serverless runtimes keep the work alive via waitUntil until REVIEW or FAILED.
+    after(() => runImportProcessing(batch.id));
 
     return apiSuccess(serializeBatchSummary(batch, batch.rows), { status: 201 });
   } catch (error) {
