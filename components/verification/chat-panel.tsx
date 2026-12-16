@@ -1,5 +1,11 @@
 import { Check, Send } from "lucide-react";
-import type { VerificationMessage } from "@/lib/spareaid-data";
+
+export type VerificationMessage = {
+  from: "request" | "holder" | "system";
+  at: string;
+  text: string;
+  fields?: { label: string; value: string }[];
+};
 
 function Bubble({ message }: { message: VerificationMessage }) {
   if (message.from === "system") {
@@ -22,9 +28,7 @@ function Bubble({ message }: { message: VerificationMessage }) {
       className={`max-w-[94%] border sm:max-w-[86%] ${
         fromHolder
           ? "mr-auto border-charcoal/20 bg-white"
-          : message.from === "engineer"
-            ? "ml-auto border-safety-ink/45 bg-safety/[0.07]"
-            : "ml-auto border-charcoal/25 bg-charcoal text-ivory"
+          : "ml-auto border-charcoal/25 bg-charcoal text-ivory"
       }`}
     >
       <div className="px-3 py-2.5 sm:px-4">
@@ -34,11 +38,7 @@ function Bubble({ message }: { message: VerificationMessage }) {
               message.from === "request" ? "text-steel" : "text-charcoal/45"
             }`}
           >
-            {message.from === "holder"
-              ? "Holder"
-              : message.from === "engineer"
-                ? "Engineer / demo action"
-                : "SpareAid check request"}
+            {message.from === "holder" ? "Holder response" : "SpareAid check request"}
           </p>
           <span
             className={`font-mono text-[8px] uppercase tracking-label ${
@@ -92,14 +92,13 @@ function Bubble({ message }: { message: VerificationMessage }) {
         {fromHolder ? (
           <p className="mt-2 flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
             <Check aria-hidden="true" className="h-2.5 w-2.5" />
-            Answer logged
+            Stored in VerificationResponse
           </p>
-        ) : null}
-        {message.from === "request" ? (
+        ) : (
           <p className="mt-2 flex items-center justify-end gap-1.5 font-mono text-[8px] uppercase tracking-label text-steel">
-            Sent <Send aria-hidden="true" className="h-2.5 w-2.5" />
+            Recorded <Send aria-hidden="true" className="h-2.5 w-2.5" />
           </p>
-        ) : null}
+        )}
       </div>
     </li>
   );
@@ -108,9 +107,11 @@ function Bubble({ message }: { message: VerificationMessage }) {
 export function ChatPanel({
   messages,
   title,
+  deliveryLabel,
 }: {
   messages: VerificationMessage[];
   title: string;
+  deliveryLabel: string;
 }) {
   return (
     <div className="border border-charcoal/20 bg-ivory">
@@ -118,8 +119,8 @@ export function ChatPanel({
         <p className="font-mono text-[9px] uppercase tracking-label text-charcoal">
           {title}
         </p>
-        <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-          Demo transcript · no channel connected
+        <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/45">
+          {deliveryLabel}
         </p>
       </div>
       <ol className="space-y-2.5 px-3 py-4 sm:px-4">
@@ -128,7 +129,7 @@ export function ChatPanel({
         ))}
       </ol>
       <p className="border-t border-charcoal/15 px-3 py-2 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/35 sm:px-4">
-        Telegram-style illustration. No message was sent or received.
+        Derived from stored VerificationRequest and VerificationResponse rows.
       </p>
     </div>
   );

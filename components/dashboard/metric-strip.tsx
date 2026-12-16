@@ -1,10 +1,10 @@
-import { demoMetrics } from "@/lib/spareaid-data";
+import type { MetricCardItem } from "~/lib/console/queries";
 
-export function MetricStrip() {
+export function MetricStrip({ metrics }: { metrics: MetricCardItem[] }) {
   return (
     <dl className="grid grid-cols-2 gap-px border border-charcoal/15 bg-charcoal/15 lg:grid-cols-4">
-      {demoMetrics.map((metric, index) => {
-        const accent = index === 0;
+      {metrics.map((metric, index) => {
+        const accent = metric.accent ?? index === 0;
         return (
           <div
             key={metric.label}

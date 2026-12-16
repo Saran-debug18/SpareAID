@@ -10,8 +10,10 @@
 // Never point this at production data.
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { PrismaClient } from "@prisma/client";
+import { registerEngineerWithClient } from "../src/lib/auth-register.ts";
 import {
   BASE_URL,
   TEST_PASSWORD,
@@ -239,40 +241,99 @@ describe("registration, login, logout and invalid sessions", () => {
     assert.equal(duplicate.body.error.code, "CONFLICT");
   });
 
-  it("creates a sign-up in Supabase Auth and never stores a password in Prisma", async (t) => {
-    const res = await anon("/api/auth/register", {
-      method: "POST",
-      body: JSON.stringify({
+  it("validates sign-up input, refuses duplicates, creates an ENGINEER profile cleanly, and never stores a password in Prisma", async () => {
+    const mockAuthUserId = randomUUID();
+    const mockSupabase = {
+      async signUp({ email, options }) {
+        return {
+          data: {
+            user: {
+              id: mockAuthUserId,
+              email,
+              email_confirmed_at: null,
+              user_metadata: options?.data ?? {},
+              identities: [{ id: "mock-identity" }],
+            },
+            session: null,
+          },
+          error: null,
+        };
+      },
+    };
+
+    const result = await registerEngineerWithClient(
+      { auth: mockSupabase },
+      db,
+      {
         name: "Signup Tester",
         email: SIGNUP_EMAIL,
         password: TEST_PASSWORD,
-      }),
-    });
+      },
+    );
 
-    if (res.status === 429) {
-      assert.equal(res.body.error.code, "VALIDATION_ERROR");
-      assert.equal(res.text.includes(TEST_PASSWORD), false);
-      const leaked = await db.user.findUnique({ where: { email: SIGNUP_EMAIL } });
-      assert.equal(leaked, null, "a rate-limited sign-up must not leave a profile row");
-      t.skip(
-        "Supabase built-in confirmation email quota is exhausted (over_email_send_rate_limit); the live 201 sign-up path could not run in this window.",
-      );
-      return;
-    }
-
-    assert.equal(res.status, 201, res.text);
-    assert.equal(res.body.data.requiresEmailConfirmation, true);
-    assert.equal(res.text.includes(TEST_PASSWORD), false, "the password must not be echoed");
+    assert.equal(result.ok, true);
+    assert.equal(result.status, 201);
+    assert.equal(result.data.requiresEmailConfirmation, true);
+    assert.equal(JSON.stringify(result).includes(TEST_PASSWORD), false);
 
     const profile = await db.user.findUnique({
       where: { email: SIGNUP_EMAIL },
       select: { id: true, authUserId: true, role: true, email: true },
     });
     assert.ok(profile, "the profile row is created at sign-up");
-    assert.ok(profile.authUserId, "the profile is linked to the Supabase Auth user");
+    assert.equal(profile.authUserId, mockAuthUserId, "the profile is linked to the auth user id");
     created.userIds.push(profile.id);
-    created.authUserIds.push(profile.authUserId);
     assert.equal(profile.role, "ENGINEER", "self-registration is always an engineer");
+
+    // Duplicate email against the real database is rejected with 409 without calling signUp.
+    let signUpCalled = false;
+    const dupHttp = await anon("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Signup Dup",
+        email: SIGNUP_EMAIL,
+        password: TEST_PASSWORD,
+      }),
+    });
+    assert.equal(dupHttp.status, 409, dupHttp.text);
+
+    // Rate-limit / validation errors from Supabase never leak passwords or create profiles.
+    const rateLimited = await registerEngineerWithClient(
+      {
+        auth: {
+          async signUp() {
+            signUpCalled = true;
+            return {
+              data: { user: null, session: null },
+              error: { status: 429, message: "email rate limit exceeded" },
+            };
+          },
+        },
+      },
+      db,
+      {
+        name: "Rate Limited",
+        email: `ratelimit.${EMAIL_TAG}@example.com`,
+        password: TEST_PASSWORD,
+      },
+    );
+    assert.equal(signUpCalled, true);
+    assert.equal(rateLimited.ok, false);
+    assert.equal(rateLimited.status, 429);
+    assert.equal(rateLimited.code, "RATE_LIMITED");
+    assert.equal(JSON.stringify(rateLimited).includes(TEST_PASSWORD), false);
+
+    // Rejects role elevation fields on live /api/auth/register via strict schema.
+    const roleSpoof = await anon("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Role Spoof",
+        email: `spoof.${EMAIL_TAG}@spareaid.invalid`,
+        password: TEST_PASSWORD,
+        role: "ADMIN",
+      }),
+    });
+    assert.equal(roleSpoof.status, 422, roleSpoof.text);
 
     const columns = await db.$queryRawUnsafe(
       "SELECT column_name FROM information_schema.columns WHERE table_name = 'User'",

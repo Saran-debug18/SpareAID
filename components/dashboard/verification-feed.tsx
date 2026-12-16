@@ -2,36 +2,55 @@ import Link from "next/link";
 import {
   BadgeCheck,
   CircleSlash,
+  Clock3,
   PackageX,
-  Plus,
   TimerOff,
 } from "lucide-react";
 import { Panel } from "@/components/app/panel";
 import { StatusPill, type PillTone } from "@/components/app/status-pill";
-import { demoActivity, type ActivityKind } from "@/lib/spareaid-data";
+import type { DashboardVerificationItem } from "~/lib/console/queries";
 
-const kindMeta: Record<
-  ActivityKind,
-  { icon: typeof BadgeCheck; label: string; tone: PillTone }
-> = {
-  confirmed: { icon: BadgeCheck, label: "Confirmed", tone: "positive" },
-  mismatch: { icon: CircleSlash, label: "Mismatch", tone: "negative" },
-  unavailable: { icon: PackageX, label: "Unavailable", tone: "neutral" },
-  timeout: { icon: TimerOff, label: "Timed out", tone: "muted" },
-  reservation: { icon: Plus, label: "Reservation", tone: "neutral" },
-  request: { icon: Plus, label: "Request", tone: "pending" },
-};
+function statusMeta(status: string): {
+  icon: typeof BadgeCheck;
+  label: string;
+  tone: PillTone;
+} {
+  switch (status) {
+    case "CONFIRMED":
+      return { icon: BadgeCheck, label: "Confirmed", tone: "positive" };
+    case "PARTIALLY_AVAILABLE":
+      return { icon: BadgeCheck, label: "Partial", tone: "positive" };
+    case "REJECTED":
+      return { icon: CircleSlash, label: "Mismatch", tone: "negative" };
+    case "UNAVAILABLE":
+      return { icon: PackageX, label: "Unavailable", tone: "neutral" };
+    case "NEEDS_CLARIFICATION":
+      return { icon: CircleSlash, label: "Needs clarification", tone: "neutral" };
+    case "TIMED_OUT":
+      return { icon: TimerOff, label: "Timed out", tone: "muted" };
+    case "CANCELLED":
+      return { icon: TimerOff, label: "Cancelled", tone: "muted" };
+    default:
+      return { icon: Clock3, label: "Pending", tone: "pending" };
+  }
+}
 
-export function VerificationFeed({ className = "" }: { className?: string }) {
-  const events = demoActivity.filter((event) =>
-    ["confirmed", "mismatch", "unavailable", "timeout", "request"].includes(event.kind),
-  );
+function shortTimestamp(iso: string): string {
+  return `${new Date(iso).toISOString().slice(0, 16).replace("T", " ")}Z`;
+}
 
+export function VerificationFeed({
+  items,
+  className = "",
+}: {
+  items: DashboardVerificationItem[];
+  className?: string;
+}) {
   return (
     <Panel
       className={className}
       title="Recent verification activity"
-      meta="Physical checks · demo responses"
+      meta="Live PostgreSQL · Telegram not connected"
       bodyClassName="p-0"
       action={
         <Link
@@ -42,50 +61,61 @@ export function VerificationFeed({ className = "" }: { className?: string }) {
         </Link>
       }
     >
-      <ol className="divide-y divide-charcoal/10">
-        {events.slice(0, 5).map((event) => {
-          const meta = kindMeta[event.kind];
-          const Icon = meta.icon;
-          return (
-            <li key={event.id} className="px-4 py-3.5 sm:px-5">
-              <div className="flex items-start gap-3">
-                <Icon
-                  aria-hidden="true"
-                  className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
-                    event.kind === "confirmed"
-                      ? "text-safety-ink"
-                      : event.kind === "mismatch"
-                        ? "text-charcoal"
-                        : "text-charcoal/40"
-                  }`}
-                  strokeWidth={1.75}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                    <p className="text-[12px] leading-snug text-charcoal">
-                      {event.title}
+      {items.length === 0 ? (
+        <p className="px-4 py-6 font-mono text-[9px] uppercase leading-relaxed tracking-label text-charcoal/45 sm:px-5">
+          No verification requests recorded yet. Telegram physical checks are not
+          live in this environment.
+        </p>
+      ) : (
+        <ol className="divide-y divide-charcoal/10">
+          {items.map((event) => {
+            const meta = statusMeta(event.status);
+            const Icon = meta.icon;
+            return (
+              <li key={event.id} className="px-4 py-3.5 sm:px-5">
+                <div className="flex items-start gap-3">
+                  <Icon
+                    aria-hidden="true"
+                    className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                      meta.tone === "positive"
+                        ? "text-safety-ink"
+                        : meta.tone === "negative"
+                          ? "text-charcoal"
+                          : "text-charcoal/40"
+                    }`}
+                    strokeWidth={1.75}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                      <p className="text-[12px] leading-snug text-charcoal">
+                        {event.reference} · {event.designation}
+                      </p>
+                      <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/40">
+                        {shortTimestamp(event.timestamp)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-charcoal/55">
+                      Requested {event.requestedQuantity} pcs
+                      {event.confirmedQuantity !== null
+                        ? ` · holder reported ${event.confirmedQuantity} pcs`
+                        : " · awaiting holder response"}
+                      {event.responseSource ? ` via ${event.responseSource}` : ""}
                     </p>
-                    <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/40">
-                      {event.at}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[11px] leading-relaxed text-charcoal/55">
-                    {event.detail}
-                  </p>
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <StatusPill tone={meta.tone}>{meta.label}</StatusPill>
-                    <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/40">
-                      {event.requestId} · {event.holder}
-                    </span>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <StatusPill tone={meta.tone}>{meta.label}</StatusPill>
+                      <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/40">
+                        {event.requestReference} · {event.holderCode}
+                      </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </li>
-          );
-        })}
-      </ol>
+              </li>
+            );
+          })}
+        </ol>
+      )}
       <p className="border-t border-charcoal/15 px-4 py-2.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/35 sm:px-5">
-        Simulated demo responses. No messaging channel is connected.
+        Live verification records from PostgreSQL. Telegram bot delivery is not connected.
       </p>
     </Panel>
   );

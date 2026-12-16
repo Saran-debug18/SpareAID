@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -14,10 +14,25 @@ import {
   X,
 } from "lucide-react";
 import { initialsOf, navItemsForRole, roleLabel, routeLabels } from "@/lib/app-nav";
-import { demoActivity, demoRequests } from "@/lib/spareaid-data";
 import type { ShellUser } from "@/components/navigation/shell-user";
+import type { ActivityItemDto } from "~/lib/console/queries";
 
 type Crumb = { label: string; href: string };
+
+type SearchRequestRow = {
+  id: string;
+  reference: string;
+  designation: string;
+  quantity: number;
+};
+
+type SearchReservationRow = {
+  id: string;
+  reference: string;
+  quantity: number;
+  inventoryItem: { designation: string };
+  request: { reference: string };
+};
 
 function useCrumbs(): Crumb[] {
   const pathname = usePathname();
@@ -40,6 +55,10 @@ function useCrumbs(): Crumb[] {
   }, [pathname]);
 }
 
+function shortTime(iso: string): string {
+  return `${new Date(iso).toISOString().slice(0, 16).replace("T", " ")}Z`;
+}
+
 export function AppTopbar({
   user,
   onOpenMenu,
@@ -53,7 +72,54 @@ export function AppTopbar({
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState<"notifications" | "profile" | null>(null);
   const [signingOut, setSigningOut] = useState(false);
+  const [activityItems, setActivityItems] = useState<ActivityItemDto[]>([]);
+  const [activityLoaded, setActivityLoaded] = useState(false);
+  const [searchRequests, setSearchRequests] = useState<SearchRequestRow[]>([]);
+  const [searchReservations, setSearchReservations] = useState<SearchReservationRow[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const loadRecentActivity = useCallback(async () => {
+    try {
+      const response = await fetch("/api/activity?page=1&pageSize=5", {
+        cache: "no-store",
+        headers: { accept: "application/json" },
+      });
+      const body = await response.json().catch(() => null);
+      if (response.ok && Array.isArray(body?.data)) {
+        setActivityItems(body.data as ActivityItemDto[]);
+      }
+    } catch {
+      /* ignore transient topbar refresh errors */
+    } finally {
+      setActivityLoaded(true);
+    }
+  }, []);
+
+  const loadSearchEntities = useCallback(async () => {
+    try {
+      if (user.role === "HOLDER") {
+        const response = await fetch("/api/reservations?page=1&pageSize=12", {
+          cache: "no-store",
+          headers: { accept: "application/json" },
+        });
+        const body = await response.json().catch(() => null);
+        if (response.ok && Array.isArray(body?.data)) {
+          setSearchReservations(body.data as SearchReservationRow[]);
+        }
+      } else if (user.role === "ENGINEER" || user.role === "ADMIN") {
+        const response = await fetch("/api/requests?page=1&pageSize=12", {
+          cache: "no-store",
+          headers: { accept: "application/json" },
+        });
+        const body = await response.json().catch(() => null);
+        if (response.ok && Array.isArray(body?.data)) {
+          setSearchRequests(body.data as SearchRequestRow[]);
+        }
+      }
+    } catch {
+      /* ignore transient search fetch errors */
+    }
+  }, [user.role]);
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -65,6 +131,16 @@ export function AppTopbar({
       router.refresh();
     }
   }
+
+  useEffect(() => {
+    void loadRecentActivity();
+  }, [loadRecentActivity]);
+
+  useEffect(() => {
+    if (menu === "notifications") {
+      void loadRecentActivity();
+    }
+  }, [menu, loadRecentActivity]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -83,11 +159,12 @@ export function AppTopbar({
 
   useEffect(() => {
     if (searchOpen) {
+      void loadSearchEntities();
       const id = window.setTimeout(() => inputRef.current?.focus(), 30);
       return () => window.clearTimeout(id);
     }
     setQuery("");
-  }, [searchOpen]);
+  }, [searchOpen, loadSearchEntities]);
 
   const results = useMemo(() => {
     const term = query.trim().toLowerCase();
@@ -97,15 +174,26 @@ export function AppTopbar({
         item.label.toLowerCase().includes(term) ||
         item.description.toLowerCase().includes(term),
     );
-    const requestMatches = demoRequests.filter(
+    const requestMatches = searchRequests.filter(
       (request) =>
         !term ||
-        request.id.toLowerCase().includes(term) ||
+        request.reference.toLowerCase().includes(term) ||
         request.designation.toLowerCase().includes(term),
     );
+    const reservationMatches = searchReservations.filter(
+      (r) =>
+        !term ||
+        r.reference.toLowerCase().includes(term) ||
+        r.inventoryItem.designation.toLowerCase().includes(term) ||
+        r.request.reference.toLowerCase().includes(term),
+    );
 
-    return { navMatches, requestMatches: requestMatches.slice(0, 4) };
-  }, [query, user.role]);
+    return {
+      navMatches,
+      requestMatches: requestMatches.slice(0, 4),
+      reservationMatches: reservationMatches.slice(0, 4),
+    };
+  }, [query, user.role, searchRequests, searchReservations]);
 
   const current = crumbs[crumbs.length - 1];
 
@@ -181,18 +269,20 @@ export function AppTopbar({
               onClick={() =>
                 setMenu((open) => (open === "notifications" ? null : "notifications"))
               }
-              aria-label="Notifications, 2 unread"
+              aria-label={`Recent activity (${activityItems.length})`}
               aria-expanded={menu === "notifications"}
               aria-haspopup="true"
               className="relative flex h-9 w-9 items-center justify-center border border-charcoal/20 text-charcoal/70 transition-colors hover:border-charcoal hover:text-charcoal"
             >
               <Bell aria-hidden="true" className="h-4 w-4" strokeWidth={1.75} />
-              <span
-                aria-hidden="true"
-                className="absolute -right-[3px] -top-[3px] flex h-3.5 w-3.5 items-center justify-center bg-safety font-mono text-[8px] leading-none text-charcoal"
-              >
-                2
-              </span>
+              {activityItems.length > 0 ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute -right-[3px] -top-[3px] flex h-3.5 w-3.5 items-center justify-center bg-safety font-mono text-[8px] leading-none text-charcoal"
+                >
+                  {activityItems.length}
+                </span>
+              ) : null}
             </button>
 
             {menu === "notifications" ? (
@@ -206,20 +296,31 @@ export function AppTopbar({
                 />
                 <div className="absolute right-0 z-20 mt-2 w-[min(88vw,320px)] border border-charcoal/20 bg-white">
                   <p className="border-b border-charcoal/15 px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-charcoal/50">
-                    Notifications / demo
+                    Recent activity · live audit
                   </p>
-                  <ul className="divide-y divide-charcoal/10">
-                    {demoActivity.slice(0, 3).map((event) => (
-                      <li key={event.id} className="px-4 py-3">
-                        <p className="text-[12px] leading-snug text-charcoal">
-                          {event.title}
-                        </p>
-                        <p className="mt-1 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-                          {event.requestId} · {event.at}
-                        </p>
-                      </li>
-                    ))}
-                  </ul>
+                  {!activityLoaded ? (
+                    <p className="px-4 py-4 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                      Loading…
+                    </p>
+                  ) : activityItems.length === 0 ? (
+                    <p className="px-4 py-4 font-mono text-[9px] uppercase leading-relaxed tracking-label text-charcoal/45">
+                      No audit events recorded for your account yet.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-charcoal/10">
+                      {activityItems.slice(0, 4).map((event) => (
+                        <li key={event.id} className="px-4 py-3">
+                          <p className="text-[12px] leading-snug text-charcoal">
+                            {event.summary}
+                          </p>
+                          <p className="mt-1 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                            {event.reference ?? event.requestReference ?? event.action} ·{" "}
+                            {shortTime(event.createdAt)}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   <Link
                     href="/activity"
                     onClick={() => setMenu(null)}
@@ -241,7 +342,10 @@ export function AppTopbar({
               aria-haspopup="true"
               className="flex h-9 items-center gap-2 border border-charcoal/20 pl-1 pr-2 text-left transition-colors hover:border-charcoal"
             >
-              <span aria-hidden="true" className="flex h-7 w-7 items-center justify-center bg-charcoal font-mono text-[9px] tracking-label text-ivory">
+              <span
+                aria-hidden="true"
+                className="flex h-7 w-7 items-center justify-center bg-charcoal font-mono text-[9px] tracking-label text-ivory"
+              >
                 {initialsOf(user.name)}
               </span>
               <span className="hidden font-mono text-[9px] uppercase tracking-label text-charcoal lg:inline">
@@ -332,8 +436,8 @@ export function AppTopbar({
                 ref={inputRef}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search requests, parts or screens"
-                aria-label="Search requests, parts or screens"
+                placeholder="Search requests, reservations or screens"
+                aria-label="Search requests, reservations or screens"
                 className="w-full bg-transparent font-mono text-[12px] uppercase tracking-label text-charcoal placeholder:text-charcoal/35 focus:outline-none"
               />
               <button
@@ -384,18 +488,18 @@ export function AppTopbar({
               {results.requestMatches.length > 0 ? (
                 <div className="py-2">
                   <p className="px-4 py-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-                    Requests / illustrative data
+                    Requests · live PostgreSQL
                   </p>
                   <ul>
                     {results.requestMatches.map((request) => (
                       <li key={request.id}>
                         <Link
-                          href={`/requests/${request.id}/matches`}
+                          href={`/requests/${encodeURIComponent(request.id)}/matches`}
                           onClick={() => setSearchOpen(false)}
                           className="flex items-baseline gap-3 px-4 py-2.5 transition-colors hover:bg-white"
                         >
                           <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-                            {request.id}
+                            {request.reference}
                           </span>
                           <span className="text-[13px] text-charcoal">
                             {request.designation}
@@ -410,15 +514,46 @@ export function AppTopbar({
                 </div>
               ) : null}
 
-              {results.navMatches.length === 0 && results.requestMatches.length === 0 ? (
+              {results.reservationMatches.length > 0 ? (
+                <div className="py-2">
+                  <p className="px-4 py-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+                    Reservations · live PostgreSQL
+                  </p>
+                  <ul>
+                    {results.reservationMatches.map((reservation) => (
+                      <li key={reservation.id}>
+                        <Link
+                          href="/reservations"
+                          onClick={() => setSearchOpen(false)}
+                          className="flex items-baseline gap-3 px-4 py-2.5 transition-colors hover:bg-white"
+                        >
+                          <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                            {reservation.reference}
+                          </span>
+                          <span className="text-[13px] text-charcoal">
+                            {reservation.inventoryItem.designation}
+                          </span>
+                          <span className="ml-auto font-mono text-[9px] uppercase tracking-label text-charcoal/40">
+                            {reservation.quantity} pcs
+                          </span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {results.navMatches.length === 0 &&
+              results.requestMatches.length === 0 &&
+              results.reservationMatches.length === 0 ? (
                 <p className="px-4 py-8 text-center font-mono text-[10px] uppercase tracking-label text-charcoal/45">
-                  No screen or request matches that term
+                  No screen or record matches that term
                 </p>
               ) : null}
             </div>
 
             <p className="border-t border-charcoal/15 px-4 py-2 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-              Esc to close · Search runs on demo data only
+              Esc to close · Scoped to your signed-in role
             </p>
           </div>
         </div>

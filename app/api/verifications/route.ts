@@ -2,14 +2,18 @@ import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess } from "~/lib/http";
 import { handleRouteError } from "~/lib/route-error";
-import { listHolderVerifications } from "~/lib/verification/queries";
+import { listScopedVerifications } from "~/lib/verification/queries";
 
 /**
  * GET /api/verifications
  *
- * Current and past physical stock checks for the signed-in holder's own
- * holder. Another holder's records are never returned. Overdue pending checks
- * are marked TIMED_OUT before the list is built.
+ * Role-scoped physical stock check queue backed by PostgreSQL VerificationRequest
+ * and VerificationResponse records:
+ *   - HOLDER: only checks belonging to the caller's linked holder.
+ *   - ENGINEER: only checks belonging to the caller's own spare requests.
+ *   - ADMIN / COORDINATOR: all verification checks.
+ *
+ * Overdue PENDING checks are marked TIMED_OUT before returning results.
  */
 
 export const runtime = "nodejs";
@@ -21,14 +25,7 @@ export async function GET() {
     if (!auth.ok) return auth.response;
     const user = auth.user;
 
-    if (user.role !== "HOLDER") {
-      return apiFailure(
-        403,
-        "FORBIDDEN",
-        "Only a holder account can list its physical stock checks.",
-      );
-    }
-    if (!user.holderId) {
+    if (user.role === "HOLDER" && !user.holderId) {
       return apiFailure(
         403,
         "FORBIDDEN",
@@ -36,8 +33,21 @@ export async function GET() {
       );
     }
 
+    if (
+      user.role !== "HOLDER" &&
+      user.role !== "ENGINEER" &&
+      user.role !== "ADMIN" &&
+      user.role !== "COORDINATOR"
+    ) {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "Your role cannot access verification records.",
+      );
+    }
+
     const db = getDb();
-    const verificationRequests = await listHolderVerifications(db, user.holderId);
+    const verificationRequests = await listScopedVerifications(db, user);
     return apiSuccess(verificationRequests);
   } catch (error) {
     return handleRouteError(error);

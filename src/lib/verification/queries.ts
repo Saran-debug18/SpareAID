@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import type { SessionUser } from "../auth.ts";
 import {
   expireOverdueVerifications,
   serializeVerificationForEngineer,
@@ -20,6 +21,43 @@ export async function listHolderVerifications(
     take: 50,
   });
   return rows.map((row) => serializeVerificationForHolder(row, now));
+}
+
+/**
+ * Role-scoped verification queue for the signed-in user.
+ *
+ * - HOLDER: only its own holder's checks (request owner details stay minimal).
+ * - ENGINEER: only checks created for its own spare requests.
+ * - ADMIN / COORDINATOR: all checks across the network.
+ */
+export async function listScopedVerifications(
+  db: PrismaClient,
+  user: SessionUser,
+  now: Date = new Date(),
+) {
+  if (user.role === "HOLDER") {
+    if (!user.holderId) return [];
+    return listHolderVerifications(db, user.holderId, now);
+  }
+
+  if (user.role === "ENGINEER") {
+    await expireOverdueVerifications(db, {}, now);
+    const rows = await db.verificationRequest.findMany({
+      where: { request: { requesterId: user.id } },
+      include: verificationInclude,
+      orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
+      take: 50,
+    });
+    return rows.map((row) => serializeVerificationForEngineer(row, now));
+  }
+
+  await expireOverdueVerifications(db, {}, now);
+  const rows = await db.verificationRequest.findMany({
+    include: verificationInclude,
+    orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
+    take: 50,
+  });
+  return rows.map((row) => serializeVerificationForEngineer(row, now));
 }
 
 /** Verification list for one request, for the owning engineer or an admin. */

@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight, RotateCcw } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
 import { btn } from "@/components/app/button-styles";
 import { Panel } from "@/components/app/panel";
 
@@ -42,7 +42,6 @@ export function SettingsPanel({
     digest: false,
   });
   const [saved, setSaved] = useState<string | null>(null);
-  const [resetNote, setResetNote] = useState<string | null>(null);
 
   const rows: { id: keyof Prefs; label: string; copy: string }[] = [
     {
@@ -179,18 +178,18 @@ export function SettingsPanel({
         meta="What is live and what is not"
         bodyClassName="p-4 sm:p-5"
       >
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div className="grid gap-4 lg:grid-cols-2">
           <div>
             <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              Data source
+              Live services
             </p>
             <p className="mt-1.5 font-mono text-[10px] text-charcoal">
-              lib/spareaid-data.ts
+              Supabase Auth + PostgreSQL (Prisma)
             </p>
             <p className="mt-2 text-[11px] leading-relaxed text-charcoal/55">
-              Accounts, sessions, inventory and spare requests use Supabase Auth and
-              PostgreSQL. Dashboard, verification and reservation screens still use
-              illustrative records.
+              Accounts, sessions, inventory, spreadsheet imports, spare requests,
+              MA-1.2 matching, reservations, verification records, and audit logs are
+              backed by PostgreSQL.
             </p>
           </div>
           <div>
@@ -198,38 +197,15 @@ export function SettingsPanel({
               Not connected
             </p>
             <p className="mt-1.5 text-[11px] leading-relaxed text-charcoal/55">
-              Telegram, file parsing and reservations are not live. All holder answers on
-              the verification screen are simulated.
+              Live Telegram Bot API messaging and webhook delivery are not connected in
+              this environment. Reservations operate independently of Telegram.
             </p>
-          </div>
-          <div>
-            <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              Reset
-            </p>
-            <button
-              type="button"
-              onClick={() =>
-                setResetNote("Nothing was reset. The demo data is fixed in the source file.")
-              }
-              className={`${btn.outline} mt-2 px-3 py-2 text-[9px]`}
-            >
-              <RotateCcw aria-hidden="true" className="h-3 w-3" />
-              Reset demo data
-            </button>
-            {resetNote ? (
-              <p
-                role="status"
-                className="mt-2 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/50"
-              >
-                {resetNote}
-              </p>
-            ) : null}
           </div>
         </div>
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-charcoal/15 pt-4">
           <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-            SpareAid console / demo build
+            SpareAid console / live database mode
           </p>
           <Link href="/" className={btn.quiet}>
             Marketing site
