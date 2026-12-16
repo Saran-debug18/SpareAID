@@ -31,6 +31,7 @@ async function loadMatches(requestId: string): Promise<LoadResult> {
   const headerList = await headers();
   const host = headerList.get("x-forwarded-host") ?? headerList.get("host");
   const protocol = headerList.get("x-forwarded-proto") ?? "http";
+  const cookie = headerList.get("cookie");
 
   if (!host) {
     return {
@@ -46,7 +47,10 @@ async function loadMatches(requestId: string): Promise<LoadResult> {
   try {
     const response = await fetch(url, {
       cache: "no-store",
-      headers: { accept: "application/json" },
+      headers: {
+        accept: "application/json",
+        ...(cookie ? { cookie } : {}),
+      },
     });
     const body = await response.json().catch(() => null);
 
@@ -88,16 +92,27 @@ function urgencyLabel(urgency: string): string {
 function ErrorPanel({ requestId, result }: { requestId: string; result: Exclude<LoadResult, { ok: true }> }) {
   const notFound = result.status === 404;
   const invalid = result.status === 422;
+  const denied = result.status === 403 || result.status === 401;
 
   return (
     <div>
       <PageHead
         eyebrow={`Request / ${requestId} / Live matching`}
-        title={notFound ? "REQUEST NOT FOUND" : invalid ? "REQUEST CANNOT BE CLASSIFIED" : "MATCHING UNAVAILABLE"}
+        title={
+          denied
+            ? "NOT AUTHORIZED"
+            : notFound
+              ? "REQUEST NOT FOUND"
+              : invalid
+                ? "REQUEST CANNOT BE CLASSIFIED"
+                : "MATCHING UNAVAILABLE"
+        }
         description={
-          notFound
-            ? "No spare request exists with this id."
-            : "The matching API did not return a result."
+          denied
+            ? "This request belongs to another account, or your role cannot open matches."
+            : notFound
+              ? "No spare request exists with this id."
+              : "The matching API did not return a result."
         }
         actions={
           <Link href="/requests" className={btn.outline}>
@@ -116,12 +131,19 @@ function ErrorPanel({ requestId, result }: { requestId: string; result: Exclude<
           was contacted.
         </p>
         <div className="mt-5 flex flex-wrap gap-2">
-          <Link href={`/requests/${encodeURIComponent(requestId)}/matches`} className={btn.dark}>
-            Try again
+          {!denied ? (
+            <Link href={`/requests/${encodeURIComponent(requestId)}/matches`} className={btn.dark}>
+              Try again
+            </Link>
+          ) : null}
+          <Link href="/requests" className={btn.outline}>
+            My requests
           </Link>
-          <Link href="/requests/new" className={btn.outline}>
-            Find a spare
-          </Link>
+          {!denied ? (
+            <Link href="/requests/new" className={btn.outline}>
+              Find a spare
+            </Link>
+          ) : null}
         </div>
       </Panel>
     </div>

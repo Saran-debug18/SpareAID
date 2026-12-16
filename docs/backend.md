@@ -17,17 +17,22 @@ adapter, exposed at `GET` and `POST /api/requests/[id]/matches`, and shown on
 [docs/matching-integration.md](./matching-integration.md) for the adapter
 mapping, the response shape, the T3 gate and the tests.
 
-## What this milestone does NOT include
+## Authentication and authorization
 
-- No authentication or authorization. See the warning below.
+Supabase Auth now provides real email/password sign-up, sign-in, sign-out and
+server-side sessions. Inventory, requests, matching and holder routes are
+protected and scoped by role. Read
+[docs/auth-security.md](./auth-security.md) for the architecture, the role
+matrix, the migration and the security test results.
+
+## What this file does NOT cover
+
 - No Telegram integration.
 - No AI text extraction.
 - No matching engine changes. The matching engine stays independent of Prisma.
 - No reservation lifecycle jobs (expiry, release, completion).
 - No manufacturer cross-reference evidence. Do not add fictional equivalence
   records to the database.
-- No real user authentication. Holder registration is guarded by an optional
-  shared admin token; see the security warning.
 
 ## Requirements
 
@@ -319,29 +324,26 @@ query parameters are validated too.
 | Migration fails through the pooler | `DIRECT_URL` is missing. Set the direct connection string. |
 | `prisma generate` fails on a build host | `DIRECT_URL` is missing. The `db:*` scripts fall back to `DATABASE_URL`; run them, not `npx prisma` directly. |
 
-## Security warning: not production-ready
+## Security status
 
-**Do not expose these endpoints until authentication and authorization exist.**
+Authentication and authorization are implemented with Supabase Auth. The old
+warnings in this file applied to the first backend milestone and are replaced
+by [docs/auth-security.md](./auth-security.md).
 
-- No session, token or identity check exists on the inventory, request and
-  matching routes. Every route except holder registration is public.
-- Holder registration (`POST /api/holders`) is an administrative write. It
-  requires the `ADMIN_TOKEN` server environment variable (16 or more
-  characters) and the same value in the `x-admin-token` header, compared in
-  constant time. Without the variable the route returns 503. This is a shared
-  secret, not a user identity, and it is not a replacement for authentication.
-- `POST /api/requests` resolves the requester from the `requesterEmail` field in
-  the body. Any caller can claim any email. This is a placeholder for the
-  authenticated session, not authentication.
-- `GET /api/inventory` returns stock for every holder. A real version must limit
-  results to the caller's holder scope.
-- `POST /api/inventory` accepts any holder id or code. A real version must check
-  that the caller belongs to that holder.
-- There is no rate limit, request size limit, CSRF protection or audit of the
-  caller's identity.
+Short version:
 
-`AuditLog.actorId` is null for inventory writes because no authenticated actor
-exists yet.
+- Every inventory, holder (list), request and match route validates the
+  Supabase Auth session on the server. No session gives 401; a wrong role or a
+  foreign record gives 403.
+- Holder accounts read and write only their own holder's inventory. Engineer
+  accounts see only their own requests. Administrators have read access and
+  administrative writes. Inventory and request bodies can no longer name the
+  holder, requester, verifier or acknowledging engineer.
+- `ADMIN_TOKEN` is still accepted for administrative holder registration and
+  account-role assignment, together with an authenticated ADMIN session. It is
+  not user authentication.
+- See [docs/auth-security.md](./auth-security.md) for the remaining limitations,
+  including the lack of rate limiting and production hardening.
 
 ## Frontend status
 

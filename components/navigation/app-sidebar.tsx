@@ -4,21 +4,27 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ArrowUpRight } from "lucide-react";
 import { Logo } from "@/components/logo";
-import { isActivePath, navItems } from "@/lib/app-nav";
+import {
+  initialsOf,
+  isActivePath,
+  navGroups,
+  navItemsForRole,
+  roleLabel,
+} from "@/lib/app-nav";
+import type { ShellUser } from "@/components/navigation/shell-user";
 
-const groups = [
-  { label: "Operations", items: navItems.slice(0, 3) },
-  { label: "Network", items: navItems.slice(3, 6) },
-  { label: "Records", items: navItems.slice(6) },
-];
-
-const counters: Record<string, string> = {
-  "/verification": "03",
-  "/reservations": "02",
-};
-
-export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
+export function AppSidebar({
+  user,
+  onNavigate,
+}: {
+  user: ShellUser;
+  onNavigate?: () => void;
+}) {
   const pathname = usePathname();
+  const items = navItemsForRole(user.role);
+  const groups = navGroups
+    .map((label) => ({ label, items: items.filter((item) => item.group === label) }))
+    .filter((group) => group.items.length > 0);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-charcoal text-ivory">
@@ -32,7 +38,7 @@ export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
           <Logo />
         </Link>
         <p className="mt-2.5 pl-[36px] font-mono text-[8px] uppercase tracking-label text-steel">
-          Operations console / Demo
+          Operations console / Secure access
         </p>
       </div>
 
@@ -46,7 +52,6 @@ export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
               {group.items.map((item) => {
                 const active = isActivePath(pathname, item.href);
                 const Icon = item.icon;
-                const count = counters[item.href];
 
                 return (
                   <li key={item.href}>
@@ -76,11 +81,6 @@ export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
                       <span className="font-mono text-[10px] uppercase tracking-label">
                         {item.label}
                       </span>
-                      {count ? (
-                        <span className="ml-auto border border-white/20 px-1.5 py-0.5 font-mono text-[8px] tracking-label text-steel">
-                          {count}
-                        </span>
-                      ) : null}
                     </Link>
                   </li>
                 );
@@ -93,12 +93,13 @@ export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
       <div className="border-t border-white/10 p-4">
         <div className="flex items-center gap-3">
           <span className="flex h-9 w-9 shrink-0 items-center justify-center border border-white/25 font-mono text-[10px] tracking-label text-ivory">
-            DE
+            {initialsOf(user.name)}
           </span>
           <div className="min-w-0">
-            <p className="truncate text-[12px] text-ivory">Demo Engineer</p>
+            <p className="truncate text-[12px] text-ivory">{user.name}</p>
             <p className="truncate font-mono text-[8px] uppercase tracking-label text-steel">
-              Maintenance Engineer
+              {roleLabel(user.role)}
+              {user.holder ? ` · ${user.holder.code}` : ""}
             </p>
           </div>
         </div>
@@ -106,10 +107,10 @@ export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
         <div className="mt-3 flex items-center justify-between gap-2 border border-safety/50 px-2 py-1.5">
           <span className="flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-safety">
             <span aria-hidden="true" className="h-1.5 w-1.5 bg-safety" />
-            Demo environment
+            Signed in
           </span>
           <span className="font-mono text-[8px] uppercase tracking-label text-steel">
-            No live data
+            {user.role}
           </span>
         </div>
 

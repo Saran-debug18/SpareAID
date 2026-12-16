@@ -20,19 +20,10 @@ export const spareRequestCreateSchema = z
     machineLine: z.string().trim().max(160).optional(),
     notes: z.string().trim().max(2000).optional(),
     neededBy: z.coerce.date().optional(),
-    /**
-     * Authentication is not implemented. The requester is resolved by email.
-     * Replace this with the authenticated session before production use.
-     */
-    requesterEmail: z
-      .string()
-      .trim()
-      .email("Enter a valid requester email.")
-      .max(320)
-      .transform((value) => value.toLowerCase()),
-    requesterName: z.string().trim().min(1).max(160).optional(),
   })
   .strict();
+// The requester is always the authenticated session. Fields such as
+// requesterEmail or requesterName are rejected by the strict schema.
 
 /** Query for GET /api/requests. */
 export const requestQuerySchema = paginationSchema.extend({

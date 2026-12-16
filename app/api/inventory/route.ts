@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { forbidden, requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
@@ -9,12 +10,14 @@ import { inventoryCreateSchema, inventoryQuerySchema } from "~/lib/validation/in
  * /api/inventory
  *
  * GET  list inventory records
- * POST create one inventory record
+ * POST create one inventory record for the caller's own holder
  *
- * SECURITY: these routes are not production-ready. There is no authentication
- * or authorization, so any caller can read all holders' stock and claim any
- * holder by id or code. Add a session, a holder scope and a rate limit before
- * this handles real data.
+ * Authorization:
+ *   - HOLDER: read and create only its own holder's stock. A holderId or
+ *     holderCode for another holder is rejected with 403.
+ *   - ADMIN:  read all stock. Writes are not allowed here.
+ *   - ENGINEER: 403. Engineers discover stock through request matching.
+ *   - No valid session: 401.
  */
 
 export const runtime = "nodejs";
@@ -34,6 +37,18 @@ function validationFailure(error: { issues: { path: (string | number)[]; message
 
 export async function GET(request: Request) {
   try {
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
+
+    if (user.role !== "HOLDER" && user.role !== "ADMIN") {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "Only holder and administrator accounts can list inventory records.",
+      );
+    }
+
     const url = new URL(request.url);
     const parsed = inventoryQuerySchema.safeParse(
       Object.fromEntries(url.searchParams),
@@ -55,8 +70,29 @@ export async function GET(request: Request) {
 
     const filters: Prisma.InventoryItemWhereInput[] = [];
 
-    if (holderId) filters.push({ holderId });
-    if (holderCode) filters.push({ holder: { code: holderCode } });
+    if (user.role === "HOLDER") {
+      if (!user.holderId || !user.holder) {
+        return apiFailure(
+          403,
+          "FORBIDDEN",
+          "This holder account has no holder linked. Ask an administrator to link it.",
+        );
+      }
+      if (holderId && holderId !== user.holderId) {
+        return forbidden("A holder can only read its own inventory.");
+      }
+      if (
+        holderCode &&
+        holderCode.toUpperCase() !== user.holder.code.toUpperCase()
+      ) {
+        return forbidden("A holder can only read its own inventory.");
+      }
+      filters.push({ holderId: user.holderId });
+    } else {
+      if (holderId) filters.push({ holderId });
+      if (holderCode) filters.push({ holder: { code: holderCode } });
+    }
+
     if (condition) filters.push({ condition });
     if (designation) {
       filters.push({
@@ -115,32 +151,58 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
+
+    if (user.role !== "HOLDER") {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "Only a holder account can add stock, and only for its own holder.",
+      );
+    }
+    if (!user.holderId || !user.holder) {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "This holder account has no holder linked. Ask an administrator to link it.",
+      );
+    }
+
     const json = await readJsonBody(request);
     if (!json.ok) return json.response;
 
-    const parsed = inventoryCreateSchema.safeParse(json.body);
+    if (typeof json.body !== "object" || json.body === null || Array.isArray(json.body)) {
+      return validationFailure({
+        issues: [{ path: [], message: "Send a JSON object." }],
+      });
+    }
+
+    const raw = { ...(json.body as Record<string, unknown>) };
+    const suppliedHolderId = typeof raw.holderId === "string" ? raw.holderId.trim() : undefined;
+    const suppliedHolderCode = typeof raw.holderCode === "string" ? raw.holderCode.trim() : undefined;
+
+    if (suppliedHolderId && suppliedHolderId !== user.holderId) {
+      return forbidden("A holder can only add stock to its own holder.");
+    }
+    if (
+      suppliedHolderCode &&
+      suppliedHolderCode.toUpperCase() !== user.holder.code.toUpperCase()
+    ) {
+      return forbidden("A holder can only add stock to its own holder.");
+    }
+
+    // The holder always comes from the session, never from the request body.
+    raw.holderId = user.holderId;
+    delete raw.holderCode;
+
+    const parsed = inventoryCreateSchema.safeParse(raw);
     if (!parsed.success) return validationFailure(parsed.error);
 
     const input = parsed.data;
     const db = getDb();
-
-    const holder = await db.holder.findFirst({
-      where: {
-        OR: [
-          ...(input.holderId ? [{ id: input.holderId }] : []),
-          ...(input.holderCode ? [{ code: input.holderCode }] : []),
-        ],
-      },
-      select: { id: true, code: true, active: true },
-    });
-
-    if (!holder) {
-      return apiFailure(
-        404,
-        "NOT_FOUND",
-        "Holder not found. Register the holder before adding inventory.",
-      );
-    }
+    const holder = user.holder;
 
     if (!holder.active) {
       return apiFailure(
@@ -169,7 +231,7 @@ export async function POST(request: Request) {
           reservedQuantity: input.reservedQuantity,
           recordedAt: new Date(),
           lastVerifiedAt: input.lastVerifiedAt,
-          lastVerifiedBy: input.lastVerifiedBy,
+          lastVerifiedBy: input.lastVerifiedAt ? user.name : null,
         },
         select: inventorySelect,
       });
@@ -179,6 +241,7 @@ export async function POST(request: Request) {
           action: "inventory.created",
           entityType: "InventoryItem",
           entityId: item.id,
+          actorId: user.id,
           summary: `Inventory item ${item.designation} created for holder ${holder.code}.`,
           metadata: {
             holderId: holder.id,

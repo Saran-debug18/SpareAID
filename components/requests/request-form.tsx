@@ -18,8 +18,6 @@ type Values = {
   widthMm: string;
   machineLine: string;
   notes: string;
-  requesterEmail: string;
-  requesterName: string;
 };
 
 const emptyValues: Values = {
@@ -32,8 +30,6 @@ const emptyValues: Values = {
   widthMm: "",
   machineLine: "",
   notes: "",
-  requesterEmail: "",
-  requesterName: "",
 };
 
 const inputBase =
@@ -92,16 +88,10 @@ function validate(values: Values) {
   if (values.notes.length > 2000) {
     errors.notes = "Keep notes under 2000 characters.";
   }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.requesterEmail.trim())) {
-    errors.requesterEmail = "Enter a valid email address. It identifies the requester until sign-in exists.";
-  }
-  if (values.requesterName.trim().length > 160) {
-    errors.requesterName = "Keep the name under 160 characters.";
-  }
   return errors;
 }
 
-export function RequestForm() {
+export function RequestForm({ accountEmail }: { accountEmail?: string }) {
   const router = useRouter();
   const [values, setValues] = useState(emptyValues);
   const [errors, setErrors] = useState<Partial<Record<keyof Values, string>>>({});
@@ -137,14 +127,12 @@ export function RequestForm() {
       designation: normalized,
       quantity: Number(values.quantity),
       urgency: values.urgency,
-      requesterEmail: values.requesterEmail.trim().toLowerCase(),
       ...(values.manufacturer.trim() ? { manufacturer: values.manufacturer.trim() } : {}),
       ...(values.boreMm.trim() ? { boreMm: Number(values.boreMm) } : {}),
       ...(values.outerDiameterMm.trim() ? { outerDiameterMm: Number(values.outerDiameterMm) } : {}),
       ...(values.widthMm.trim() ? { widthMm: Number(values.widthMm) } : {}),
       ...(values.machineLine.trim() ? { machineLine: values.machineLine.trim() } : {}),
       ...(values.notes.trim() ? { notes: values.notes.trim() } : {}),
-      ...(values.requesterName.trim() ? { requesterName: values.requesterName.trim() } : {}),
     };
 
     setPending(true);
@@ -304,22 +292,10 @@ export function RequestForm() {
               {fieldError("notes") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("notes")}</p> : null}
             </div>
 
-            <div className="grid gap-4 border-t border-charcoal/10 pt-4 sm:grid-cols-2">
-              <div>
-                <label htmlFor="requesterEmail" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
-                  Your email <span className="text-safety-ink">*</span>
-                </label>
-                <input id="requesterEmail" type="email" value={values.requesterEmail} onChange={(e) => setField("requesterEmail", e.target.value)} placeholder="name@plant.example" autoComplete="email" aria-invalid={Boolean(fieldError("requesterEmail"))} className={`${inputBase} mt-2 ${fieldError("requesterEmail") ? "border-safety-ink" : "border-charcoal/25"}`} />
-                <p className="mt-1.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/35">
-                  Sign-in does not exist yet. The email identifies the requester and is recorded in the audit log. Do not use it as proof of identity.
-                </p>
-                {fieldError("requesterEmail") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("requesterEmail")}</p> : null}
-              </div>
-              <div>
-                <label htmlFor="requesterName" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">Your name <span className="text-charcoal/35">(optional)</span></label>
-                <input id="requesterName" value={values.requesterName} onChange={(e) => setField("requesterName", e.target.value)} placeholder="Optional" autoComplete="name" className={`${inputBase} mt-2 border-charcoal/25`} />
-                {fieldError("requesterName") ? <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{fieldError("requesterName")}</p> : null}
-              </div>
+            <div className="border-t border-charcoal/10 pt-4">
+              <p className="font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/45">
+                Filed under your signed-in account{accountEmail ? ` (${accountEmail})` : ""}. The requester is taken from the session, not from a typed email. The audit row records your user id.
+              </p>
             </div>
           </div>
 

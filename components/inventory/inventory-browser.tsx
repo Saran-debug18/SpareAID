@@ -49,11 +49,13 @@ export function InventoryBrowser({
   initialTotal,
   holders,
   loadError,
+  canEdit,
 }: {
   initialItems: InventoryRecord[];
   initialTotal: number;
   holders: HolderSummary[];
   loadError: string | null;
+  canEdit: boolean;
 }) {
   const router = useRouter();
   const [items, setItems] = useState(initialItems);
@@ -128,7 +130,7 @@ export function InventoryBrowser({
     setNeedsCheck(false);
   }
 
-  const formOpen = creating || editing !== null;
+  const formOpen = canEdit && (creating || editing !== null);
 
   const panel = (
     <Panel
@@ -140,17 +142,19 @@ export function InventoryBrowser({
           <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
             {loading ? "Loading…" : `${items.length} shown · ${total} in database`}
           </span>
-          <button
-            type="button"
-            onClick={() => {
-              setCreating((v) => !v);
-              setEditing(null);
-            }}
-            className={`${btn.solid} px-3 py-1.5`}
-          >
-            <Plus aria-hidden="true" className="h-3.5 w-3.5" />
-            Add record
-          </button>
+          {canEdit ? (
+            <button
+              type="button"
+              onClick={() => {
+                setCreating((v) => !v);
+                setEditing(null);
+              }}
+              className={`${btn.solid} px-3 py-1.5`}
+            >
+              <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+              Add record
+            </button>
+          ) : null}
         </span>
       }
     >
@@ -238,11 +242,11 @@ export function InventoryBrowser({
                 <button type="button" onClick={clearFilters} className="font-mono text-[9px] uppercase tracking-label text-safety-ink underline underline-offset-4">
                   Clear filters
                 </button>
-              ) : (
+              ) : canEdit ? (
                 <button type="button" onClick={() => setCreating(true)} className={`${btn.solid} px-3 py-1.5`}>
                   <Plus aria-hidden="true" className="h-3.5 w-3.5" /> Add record
                 </button>
-              )
+              ) : undefined
             }
           />
         </div>
@@ -285,14 +289,18 @@ export function InventoryBrowser({
                     <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] font-medium tabular-nums">{record.availableQuantity}</td>
                     <td className="whitespace-nowrap px-4 py-3 align-top"><FreshnessCell record={record} /></td>
                     <td className="px-4 py-3 pr-5 align-top text-right">
-                      <button
-                        type="button"
-                        disabled={!record.holder.active}
-                        onClick={() => { setEditing(record); setCreating(false); }}
-                        className="inline-flex items-center gap-1.5 border border-charcoal/25 px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label text-charcoal transition-colors hover:border-charcoal hover:bg-charcoal hover:text-ivory disabled:cursor-not-allowed disabled:border-charcoal/15 disabled:text-charcoal/30"
-                      >
-                        <Pencil aria-hidden="true" className="h-3 w-3" /> Edit
-                      </button>
+                      {canEdit ? (
+                        <button
+                          type="button"
+                          disabled={!record.holder.active}
+                          onClick={() => { setEditing(record); setCreating(false); }}
+                          className="inline-flex items-center gap-1.5 border border-charcoal/25 px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label text-charcoal transition-colors hover:border-charcoal hover:bg-charcoal hover:text-ivory disabled:cursor-not-allowed disabled:border-charcoal/15 disabled:text-charcoal/30"
+                        >
+                          <Pencil aria-hidden="true" className="h-3 w-3" /> Edit
+                        </button>
+                      ) : (
+                        <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">Read only</span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -310,14 +318,16 @@ export function InventoryBrowser({
                       {record.holder.code} · {record.manufacturer} · {dimensionLabel(record)}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={!record.holder.active}
-                    onClick={() => { setEditing(record); setCreating(false); }}
-                    className="inline-flex shrink-0 items-center gap-1.5 border border-charcoal/25 px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label disabled:cursor-not-allowed disabled:border-charcoal/15 disabled:text-charcoal/30"
-                  >
-                    <Pencil aria-hidden="true" className="h-3 w-3" /> Edit
-                  </button>
+                  {canEdit ? (
+                    <button
+                      type="button"
+                      disabled={!record.holder.active}
+                      onClick={() => { setEditing(record); setCreating(false); }}
+                      className="inline-flex shrink-0 items-center gap-1.5 border border-charcoal/25 px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label disabled:cursor-not-allowed disabled:border-charcoal/15 disabled:text-charcoal/30"
+                    >
+                      <Pencil aria-hidden="true" className="h-3 w-3" /> Edit
+                    </button>
+                  ) : null}
                 </div>
                 <div className="mt-2.5 flex flex-wrap gap-x-5 gap-y-1">
                   <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Recorded <span className="text-charcoal">{record.recordedQuantity}</span></span>

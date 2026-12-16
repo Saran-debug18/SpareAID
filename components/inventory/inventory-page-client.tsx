@@ -10,11 +10,15 @@ export function InventoryPageClient({
   initialTotal,
   holders,
   loadError,
+  canEdit,
+  canRegister,
 }: {
   initialItems: InventoryRecord[];
   initialTotal: number;
   holders: HolderSummary[];
   loadError: string | null;
+  canEdit: boolean;
+  canRegister: boolean;
 }) {
   const [holderList, setHolderList] = useState(holders);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -32,13 +36,20 @@ export function InventoryPageClient({
 
   return (
     <div className="space-y-3">
-      <HolderRegisterForm holders={holderList} onRegistered={() => void refreshHolders()} />
+      {canRegister ? (
+        <HolderRegisterForm
+          holders={holderList}
+          adminSession
+          onRegistered={() => void refreshHolders()}
+        />
+      ) : null}
       <InventoryBrowser
         key={refreshKey}
         initialItems={initialItems}
         initialTotal={initialTotal}
         holders={holderList}
         loadError={loadError}
+        canEdit={canEdit}
       />
     </div>
   );

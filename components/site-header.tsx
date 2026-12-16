@@ -36,6 +36,12 @@ export function SiteHeader() {
             <span className="h-1.5 w-1.5 bg-safety" aria-hidden="true" />
             Industrial sourcing network
           </span>
+          <a
+            href="/login"
+            className="hidden font-mono text-[10px] uppercase tracking-label text-steel transition-colors hover:text-ivory sm:inline"
+          >
+            Sign in
+          </a>
           <ActionLink href="#start" className="px-3.5 py-2.5 text-[10px] sm:px-5">
             Find a spare
           </ActionLink>

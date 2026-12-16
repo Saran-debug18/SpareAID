@@ -70,17 +70,20 @@ enum ReservationStatus {
 
 // ---------------------------------------------------------------- models ---
 
-/// An account. Authentication is NOT implemented in this milestone: the API
-/// resolves users by email and this table holds no password or token.
+/// An application account linked one-to-one with a Supabase Auth user.
+/// Passwords and sessions are kept by Supabase Auth, never in this table.
 model User {
   id        String   @id @default(cuid())
+  /// Supabase auth.users.id. NULL only for legacy rows that never signed in.
+  authUserId String? @unique @db.Uuid
   email     String   @unique @db.VarChar(320)
   name      String   @db.VarChar(160)
   role      UserRole @default(ENGINEER)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  /// A user can be linked to one holder organisation.
+  /// A HOLDER account is linked to exactly one holder organisation.
+  /// The database check constraint keeps role and holderId in step.
   holderId String? @unique
   holder   Holder? @relation(fields: [holderId], references: [id], onDelete: SetNull)
 

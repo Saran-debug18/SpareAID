@@ -123,16 +123,17 @@ holder (201); the test holder was then removed. `test:api-errors` 6/6;
 exact on every tier with no false positives or negatives. TypeScript and
 `next build` exit 0.
 
-## Known gaps (blockers, not features)
+## Superseded by the auth milestone
 
-- There is no authentication. Inventory edits and request creation are public
-  to anyone who can reach the app. Do not expose it publicly until sign-in
-  and holder scoping exist.
-- The requester email on the request form is a placeholder identity, not
-  sign-in.
-- `POST /api/holders` uses one shared admin token. It is not per-user
-  identity, not verification, and it has no holder scoping.
+The gaps listed here applied to the inventory/requests milestone. Supabase Auth
+and role scoping now close the authentication, requester-identity and holder
+scoping gaps. See [docs/auth-security.md](./auth-security.md).
+
+Remaining gaps after the auth milestone:
+
 - The Excel and paste import placeholders still do nothing. Manual entry is
   real.
-- The dashboard, verification, reservations, activity and settings pages
-  still show demo data.
+- The dashboard, verification, reservations and activity pages still show
+  demo data (they are behind the signed-in console layout).
+- Supabase Auth's built-in email sender is rate-limited. Configure custom SMTP
+  before inviting many users.

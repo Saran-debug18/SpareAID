@@ -123,11 +123,13 @@ export function createPrismaMatchRepository(db: PrismaClient): MatchRepository {
           action: "request.matches.acknowledged",
           entityType: "SpareRequest",
           entityId: record.requestId,
+          actorId: record.acknowledgedByUserId ?? null,
           summary: `Engineer ${record.acknowledgedBy} acknowledged ${record.candidateCount} T3 alternative${
             record.candidateCount === 1 ? "" : "s"
           } for request ${record.requestReference}.`,
           metadata: {
             acknowledgedBy: record.acknowledgedBy,
+            acknowledgedByUserId: record.acknowledgedByUserId ?? null,
             note: record.note,
             inventoryItemIds: record.tiers,
           },

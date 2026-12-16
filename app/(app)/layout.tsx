@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { AppShell } from "@/components/navigation/app-shell";
+import { requirePageUser } from "~/lib/auth";
 
 export const metadata: Metadata = {
   title: {
@@ -7,9 +8,22 @@ export const metadata: Metadata = {
     template: "%s — SpareAid Console",
   },
   description:
-    "SpareAid operations console demo: requests, deterministic matching, physical verification, inventory and reservations.",
+    "SpareAid operations console: requests, deterministic matching, physical verification and inventory.",
 };
 
-export default function AppLayout({ children }: { children: React.ReactNode }) {
-  return <AppShell>{children}</AppShell>;
+export default async function AppLayout({ children }: { children: React.ReactNode }) {
+  const user = await requirePageUser("/dashboard");
+
+  return (
+    <AppShell
+      user={{
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        holder: user.holder,
+      }}
+    >
+      {children}
+    </AppShell>
+  );
 }

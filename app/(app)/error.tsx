@@ -20,8 +20,9 @@ export default function AppError({
         This screen could not load
       </h1>
       <p className="mt-3 text-sm leading-relaxed text-charcoal/60">
-        The demo interface hit an unexpected error. Your data is not affected because
-        this build runs on local mock data only.
+        The console hit an unexpected error while loading. No demo data is shown as a
+        fallback and nothing was changed. Try again, or sign in again if your session
+        ended.
       </p>
       {error.digest ? (
         <p className="mt-3 font-mono text-[9px] uppercase tracking-label text-charcoal/35">

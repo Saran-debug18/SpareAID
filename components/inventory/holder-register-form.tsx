@@ -27,7 +27,7 @@ const empty: Values = {
   area: "", city: "", country: "", adminToken: "",
 };
 
-function validate(v: Values): Partial<Record<keyof Values, string>> {
+function validate(v: Values, requireToken = true): Partial<Record<keyof Values, string>> {
   const errors: Partial<Record<keyof Values, string>> = {};
   if (!/^[A-Za-z]{2}-\d{4}$/.test(v.code.trim())) {
     errors.code = "Use the format AA-0000, for example DE-0722.";
@@ -42,7 +42,7 @@ function validate(v: Values): Partial<Record<keyof Values, string>> {
   if (v.country.trim() && v.country.trim().length !== 2) {
     errors.country = "Use the two-letter country code, for example DE.";
   }
-  if (!v.adminToken.trim()) {
+  if (requireToken && !v.adminToken.trim()) {
     errors.adminToken = "Enter the admin token. Without it the server refuses registration.";
   }
   return errors;
@@ -51,9 +51,11 @@ function validate(v: Values): Partial<Record<keyof Values, string>> {
 export function HolderRegisterForm({
   holders,
   onRegistered,
+  adminSession = false,
 }: {
   holders: HolderSummary[];
   onRegistered: () => void;
+  adminSession?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [values, setValues] = useState(empty);
@@ -66,14 +68,14 @@ export function HolderRegisterForm({
   function setField<K extends keyof Values>(field: K, value: Values[K]) {
     setValues((c) => {
       const next = { ...c, [field]: value };
-      if (submitted) setErrors(validate(next));
+      if (submitted) setErrors(validate(next, !adminSession));
       return next;
     });
   }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const next = validate(values);
+    const next = validate(values, !adminSession);
     setErrors(next);
     setSubmitted(true);
     setApiError(null);
@@ -93,7 +95,7 @@ export function HolderRegisterForm({
         ...(values.city.trim() ? { city: values.city.trim() } : {}),
         ...(values.country.trim() ? { country: values.country.trim().toUpperCase() } : {}),
       },
-      { "x-admin-token": values.adminToken.trim() },
+      adminSession ? {} : { "x-admin-token": values.adminToken.trim() },
     );
     setPending(false);
 
@@ -150,9 +152,9 @@ export function HolderRegisterForm({
         <form onSubmit={handleSubmit} noValidate className="border-t border-charcoal/15 px-4 py-4 sm:px-5">
           <p className="mb-3 flex items-start gap-2 border border-safety-ink/35 bg-safety/[0.06] px-3 py-2.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/70">
             <KeyRound aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-safety-ink" />
-            Authentication does not exist yet. Registration is an administrative operation: the server only
-            accepts it with the ADMIN_TOKEN from the server environment. Contact details are stored but never
-            returned by the holder list.
+            Holder registration is an administrative operation. The server accepts it only from an
+            authenticated ADMIN session{adminSession ? " (you are signed in as ADMIN)" : " or the ADMIN_TOKEN header"}.
+            Contact details are stored but never returned by the holder list.
           </p>
           {apiError ? (
             <p role="alert" className="mb-3 border border-safety-ink/45 bg-safety/[0.07] px-3 py-2.5 font-mono text-[9px] uppercase leading-relaxed tracking-label text-charcoal/70">
@@ -180,23 +182,25 @@ export function HolderRegisterForm({
               </div>
             ))}
           </div>
-          <div className="mt-4 max-w-md">
-            <label htmlFor="holder-adminToken" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
-              Admin token <span className="text-safety-ink">*</span>
-            </label>
-            <input
-              id="holder-adminToken"
-              type="password"
-              value={values.adminToken}
-              onChange={(e) => setField("adminToken", e.target.value)}
-              autoComplete="off"
-              aria-invalid={Boolean(submitted && errors.adminToken)}
-              className={`${inputBase} mt-2 ${submitted && errors.adminToken ? "border-safety-ink" : ""}`}
-            />
-            {submitted && errors.adminToken ? (
-              <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{errors.adminToken}</p>
-            ) : null}
-          </div>
+          {!adminSession ? (
+            <div className="mt-4 max-w-md">
+              <label htmlFor="holder-adminToken" className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
+                Admin token <span className="text-safety-ink">*</span>
+              </label>
+              <input
+                id="holder-adminToken"
+                type="password"
+                value={values.adminToken}
+                onChange={(e) => setField("adminToken", e.target.value)}
+                autoComplete="off"
+                aria-invalid={Boolean(submitted && errors.adminToken)}
+                className={`${inputBase} mt-2 ${submitted && errors.adminToken ? "border-safety-ink" : ""}`}
+              />
+              {submitted && errors.adminToken ? (
+                <p className="mt-1.5 font-mono text-[9px] uppercase tracking-label text-safety-ink">{errors.adminToken}</p>
+              ) : null}
+            </div>
+          ) : null}
           <div className="mt-4 flex justify-end">
             <button type="submit" disabled={pending} className={btn.solid}>
               {pending ? "Registering" : "Register holder"}

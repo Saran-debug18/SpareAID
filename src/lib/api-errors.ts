@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { EnvValidationError } from "./env.ts";
+import { SupabaseConfigError } from "./supabase/config.ts";
 import type { ApiErrorCode } from "./http.ts";
 
 /**
@@ -18,6 +19,17 @@ export type ErrorFailure = {
 };
 
 export function failureForError(error: unknown): ErrorFailure {
+  if (error instanceof SupabaseConfigError) {
+    console.error("[api] Supabase Auth is not configured");
+    return {
+      status: 503,
+      code: "SERVICE_UNAVAILABLE",
+      message:
+        "Authentication is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY and restart the server.",
+      details: null,
+    };
+  }
+
   if (error instanceof EnvValidationError) {
     console.error("[api] environment is not configured");
     return {

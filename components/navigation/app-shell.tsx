@@ -5,8 +5,15 @@ import { usePathname } from "next/navigation";
 import { X } from "lucide-react";
 import { AppSidebar } from "@/components/navigation/app-sidebar";
 import { AppTopbar } from "@/components/navigation/app-topbar";
+import type { ShellUser } from "@/components/navigation/shell-user";
 
-export function AppShell({ children }: { children: React.ReactNode }) {
+export function AppShell({
+  children,
+  user,
+}: {
+  children: React.ReactNode;
+  user: ShellUser;
+}) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const pathname = usePathname();
 
@@ -33,7 +40,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </a>
 
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-[268px] lg:block">
-        <AppSidebar />
+        <AppSidebar user={user} />
       </aside>
 
       {drawerOpen ? (
@@ -61,14 +68,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
             </div>
             <div className="min-h-0 flex-1">
-              <AppSidebar onNavigate={() => setDrawerOpen(false)} />
+              <AppSidebar user={user} onNavigate={() => setDrawerOpen(false)} />
             </div>
           </div>
         </div>
       ) : null}
 
       <div className="lg:pl-[268px]">
-        <AppTopbar onOpenMenu={() => setDrawerOpen(true)} />
+        <AppTopbar user={user} onOpenMenu={() => setDrawerOpen(true)} />
 
         <main
           id="app-main"
@@ -80,10 +87,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <footer className="mx-auto w-full max-w-[1500px] px-4 pb-8 sm:px-6 lg:px-8">
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-charcoal/15 pt-4">
             <p className="font-mono text-[9px] uppercase tracking-label text-charcoal/40">
-              SpareAid console / Frontend demo / Illustrative data only
+              SpareAid console / Signed-in workspace
             </p>
             <p className="font-mono text-[9px] uppercase tracking-label text-charcoal/40">
-              No live database · no live messaging
+              {user.email} · {user.role}
             </p>
           </div>
         </footer>

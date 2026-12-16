@@ -15,18 +15,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { PrismaClient } from "@prisma/client";
-
-try {
-  process.loadEnvFile(".env");
-} catch {
-  // .env is optional. Variables can come from the shell.
-}
-
-const BASE_URL = (
-  process.env.TEST_BASE_URL ??
-  process.env.API_BASE_URL ??
-  "http://localhost:3000"
-).replace(/\/$/, "");
+import {
+  BASE_URL,
+  apiClient,
+  cleanupIdentities,
+  createIdentity,
+} from "./helpers/auth.mjs";
 
 const RUN = Date.now().toString(36).toUpperCase();
 const HOLDER_CODE = `MT-${RUN}`.slice(0, 32);
@@ -41,25 +35,18 @@ const db = new PrismaClient({
 
 const created = {
   holderIds: [],
+  holderCodes: [],
   inventoryIds: [],
   requestIds: [],
-  userId: null,
+  userIds: [],
+  authUserIds: [],
+  auditEntityIds: [],
 };
 
-async function api(path, init = {}) {
-  const response = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
-  });
-  const text = await response.text();
-  let body = null;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    body = { raw: text };
-  }
-  return { status: response.status, body, text };
-}
+const api = apiClient();
+let engineerApi;
+let holderApi;
+let engineerUser;
 
 function candidateIds(data, tier) {
   return (data.tiers[tier] ?? []).map((candidate) => candidate.inventoryItemId);
@@ -111,13 +98,25 @@ before(async () => {
   });
   created.holderIds.push(inactiveHolder.id);
 
-  const user = await db.user.upsert({
-    where: { email: EMAIL },
-    update: {},
-    create: { email: EMAIL, name: "Matching Test", role: "ENGINEER" },
-    select: { id: true },
+  const engineerAccount = await createIdentity(db, {
+    email: EMAIL,
+    name: "Matching Test Engineer",
+    role: "ENGINEER",
   });
-  created.userId = user.id;
+  const holderAccount = await createIdentity(db, {
+    email: `matching.holder+${RUN.toLowerCase()}@spareaid.invalid`,
+    name: "Matching Test Holder Account",
+    role: "HOLDER",
+    holderId: holder.id,
+  });
+  for (const account of [engineerAccount, holderAccount]) {
+    created.userIds.push(account.user.id);
+    created.authUserIds.push(account.authUser.id);
+  }
+  engineerApi = engineerAccount.api;
+  holderApi = holderAccount.api;
+  engineerUser = engineerAccount.user;
+  const user = engineerUser;
 
   const verifiedYesterday = new Date(Date.now() - DAY);
   const verifiedLongAgo = new Date(Date.now() - 200 * DAY);
@@ -289,38 +288,13 @@ before(async () => {
 });
 
 after(async () => {
-  const entityIds = [...created.requestIds, ...created.inventoryIds];
-  if (entityIds.length > 0) {
-    await db.auditLog.deleteMany({ where: { entityId: { in: entityIds } } });
-  }
-  if (created.requestIds.length > 0) {
-    await db.reservation.deleteMany({
-      where: { requestId: { in: created.requestIds } },
-    });
-    await db.verificationRequest.deleteMany({
-      where: { requestId: { in: created.requestIds } },
-    });
-    await db.spareRequest.deleteMany({
-      where: { id: { in: created.requestIds } },
-    });
-  }
-  if (created.inventoryIds.length > 0) {
-    await db.inventoryItem.deleteMany({
-      where: { id: { in: created.inventoryIds } },
-    });
-  }
-  if (created.holderIds.length > 0) {
-    await db.holder.deleteMany({ where: { id: { in: created.holderIds } } });
-  }
-  if (created.userId) {
-    await db.user.deleteMany({ where: { id: created.userId } });
-  }
+  await cleanupIdentities(db, created);
   await db.$disconnect();
 });
 
 describe("GET /api/requests/[id]/matches (real server, real database)", () => {
   it("returns T1, T3, T4 and rejected groups from live inventory", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`);
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`);
     assert.equal(res.status, 200, res.text);
 
     const data = res.body.data;
@@ -369,7 +343,7 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
   });
 
   it("excludes unavailable stock and inactive holders", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`);
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`);
     const data = res.body.data;
     const all = [
       ...candidateIds(data, "matches"),
@@ -397,7 +371,7 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
   });
 
   it("marks stale inventory as unconfirmed but still shows it", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`);
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`);
     const data = res.body.data;
     const staleCandidate = data.tiers.matches.find(
       (candidate) => candidate.designation === "6205-2RS" && candidate.freshness.stale,
@@ -411,7 +385,7 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
   });
 
   it("exposes provenance for every compared value", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`);
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`);
     const candidate = res.body.data.tiers.matches.find(
       (entry) => entry.tier === "T1",
     );
@@ -425,7 +399,7 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
   });
 
   it("never returns holder contact details, coordinates or bin location", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`);
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`);
 
     for (const field of [
       "contactEmail",
@@ -442,19 +416,19 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
   });
 
   it("rejects an invalid request id with 422", async () => {
-    const res = await api(`/api/requests/${encodeURIComponent("bad id!")}/matches`);
+    const res = await engineerApi(`/api/requests/${encodeURIComponent("bad id!")}/matches`);
     assert.equal(res.status, 422, res.text);
     assert.equal(res.body.error.code, "VALIDATION_ERROR");
   });
 
   it("returns 404 for a well-formed request id that does not exist", async () => {
-    const res = await api("/api/requests/cdoesnotexist0000000000000/matches");
+    const res = await engineerApi("/api/requests/cdoesnotexist0000000000000/matches");
     assert.equal(res.status, 404, res.text);
     assert.equal(res.body.error.code, "NOT_FOUND");
   });
 
   it("rejects an invalid staleAfterDays query", async () => {
-    const res = await api(
+    const res = await engineerApi(
       `/api/requests/${created.requestIds[0]}/matches?staleAfterDays=0`,
     );
     assert.equal(res.status, 422, res.text);
@@ -468,7 +442,7 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
       where: { requestId: { in: created.requestIds } },
     });
 
-    await api(`/api/requests/${created.requestIds[0]}/matches`);
+    await engineerApi(`/api/requests/${created.requestIds[0]}/matches`);
 
     const afterCount = await db.auditLog.count({
       where: { entityId: { in: created.requestIds } },
@@ -482,7 +456,7 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
   });
 
   it("shows no ranked match when the request states no dimensions", async () => {
-    const res = await api(`/api/requests/${created.requestIds[1]}/matches`);
+    const res = await engineerApi(`/api/requests/${created.requestIds[1]}/matches`);
     const data = res.body.data;
 
     assert.equal(res.status, 200, res.text);
@@ -497,7 +471,7 @@ describe("GET /api/requests/[id]/matches (real server, real database)", () => {
 
 describe("POST /api/requests/[id]/matches (acknowledgement)", () => {
   it("rejects a body without acknowledged: true", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`, {
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`, {
       method: "POST",
       body: JSON.stringify({ acknowledged: false }),
     });
@@ -506,7 +480,7 @@ describe("POST /api/requests/[id]/matches (acknowledgement)", () => {
   });
 
   it("accepts T3 with an explicit acknowledgement and writes an audit row", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`, {
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`, {
       method: "POST",
       body: JSON.stringify({ acknowledged: true, note: "Integration test acceptance." }),
     });
@@ -530,10 +504,11 @@ describe("POST /api/requests/[id]/matches (acknowledgement)", () => {
       },
     });
     assert.equal(audits.length, 1, "exactly one acknowledgement audit row");
+    assert.equal(audits[0].actorId, engineerUser.id, "the audit actor is the signed-in engineer");
   });
 
   it("keeps the accepted T3 on a later read", async () => {
-    const res = await api(`/api/requests/${created.requestIds[0]}/matches`);
+    const res = await engineerApi(`/api/requests/${created.requestIds[0]}/matches`);
     assert.equal(res.status, 200, res.text);
 
     const accepted = res.body.data.tiers.matches.filter(
@@ -562,13 +537,12 @@ describe("POST /api/requests/[id]/matches (acknowledgement)", () => {
 
 describe("dimension capture through the existing write routes", () => {
   it("stores optional dimensions on a spare request", async () => {
-    const res = await api("/api/requests", {
+    const res = await engineerApi("/api/requests", {
       method: "POST",
       body: JSON.stringify({
         designation: "6205-2RS",
         quantity: 2,
         urgency: "STOCK_TOP_UP",
-        requesterEmail: EMAIL,
         boreMm: 25,
         outerDiameterMm: 52,
         widthMm: 15,
@@ -583,7 +557,7 @@ describe("dimension capture through the existing write routes", () => {
   });
 
   it("stores optional dimensions on an inventory item", async () => {
-    const res = await api("/api/inventory", {
+    const res = await holderApi("/api/inventory", {
       method: "POST",
       body: JSON.stringify({
         holderCode: HOLDER_CODE,

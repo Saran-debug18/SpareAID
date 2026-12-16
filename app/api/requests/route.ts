@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { normalizeDesignation } from "~/lib/normalize";
@@ -12,15 +13,16 @@ import {
 /**
  * /api/requests
  *
- * GET  list spare requests
- * POST create one spare request
+ * GET  list spare requests visible to the session
+ * POST create one spare request for the signed-in engineer
  *
- * SECURITY: these routes are not production-ready. There is no authentication
- * or authorization. POST accepts `requesterEmail` and resolves the requester by
- * email, so a caller can claim any identity. Replace this with the
- * authenticated session and a server-side role check before production.
- *
- * The matching engine is not called here. Requests are stored only.
+ * Authorization:
+ *   - ENGINEER: reads only its own requests; creates requests for itself.
+ *     The requester is always the session user. Any requesterEmail or
+ *     requesterName in the body is rejected by the strict schema.
+ *   - ADMIN: reads all requests and may create one for itself.
+ *   - HOLDER: 403.
+ *   - No valid session: 401.
  */
 
 export const runtime = "nodejs";
@@ -64,6 +66,18 @@ function validationFailure(error: { issues: { path: (string | number)[]; message
 
 export async function GET(request: Request) {
   try {
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
+
+    if (user.role !== "ENGINEER" && user.role !== "ADMIN") {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "Only engineer and administrator accounts can read spare requests.",
+      );
+    }
+
     const url = new URL(request.url);
     const parsed = requestQuerySchema.safeParse(
       Object.fromEntries(url.searchParams),
@@ -76,6 +90,19 @@ export async function GET(request: Request) {
 
     const filters: Prisma.SpareRequestWhereInput[] = [];
 
+    if (user.role === "ENGINEER") {
+      if (requesterEmail && requesterEmail !== user.email.toLowerCase()) {
+        return apiFailure(
+          403,
+          "FORBIDDEN",
+          "An engineer can only read its own requests.",
+        );
+      }
+      filters.push({ requesterId: user.id });
+    } else if (requesterEmail) {
+      filters.push({ requester: { email: requesterEmail } });
+    }
+
     if (status) filters.push({ status });
     if (urgency) filters.push({ urgency });
     if (designation) {
@@ -83,7 +110,6 @@ export async function GET(request: Request) {
         designation: { contains: designation, mode: "insensitive" },
       });
     }
-    if (requesterEmail) filters.push({ requester: { email: requesterEmail } });
 
     const where: Prisma.SpareRequestWhereInput =
       filters.length > 0 ? { AND: filters } : {};
@@ -115,6 +141,18 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
+
+    if (user.role !== "ENGINEER" && user.role !== "ADMIN") {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "Only engineer and administrator accounts can create spare requests.",
+      );
+    }
+
     const json = await readJsonBody(request);
     if (!json.ok) return json.response;
 
@@ -124,17 +162,8 @@ export async function POST(request: Request) {
     const input = parsed.data;
     const db = getDb();
 
-    // Placeholder identity: replace with the authenticated session.
-    const requester = await db.user.upsert({
-      where: { email: input.requesterEmail },
-      update: {},
-      create: {
-        email: input.requesterEmail,
-        name: input.requesterName ?? input.requesterEmail.split("@")[0],
-        role: "ENGINEER",
-      },
-      select: { id: true, email: true, name: true },
-    });
+    // Identity comes from the validated session only.
+    const requester = { id: user.id, email: user.email, name: user.name };
 
     const created = await db.$transaction(async (tx) => {
       const spareRequest = await tx.spareRequest.create({

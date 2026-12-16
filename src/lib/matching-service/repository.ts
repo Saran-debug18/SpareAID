@@ -66,6 +66,8 @@ export type AcknowledgementRecord = {
   requestId: string;
   requestReference: string;
   acknowledgedBy: string;
+  /** SpareAid User id of the authenticated engineer. */
+  acknowledgedByUserId?: string | null;
   note: string | null;
   candidateCount: number;
   tiers: string[];

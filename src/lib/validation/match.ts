@@ -28,8 +28,8 @@ export const matchQuerySchema = z.object({
  * Body for POST /api/requests/[id]/matches.
  *
  * The post is the engineer's explicit acknowledgement of the T3 differences.
- * There is no authentication in this milestone, so the server records the
- * request's requester email as the acknowledging engineer.
+ * The server records the authenticated session user as the acknowledging
+ * engineer. The body cannot name a different person.
  */
 export const matchAcknowledgementSchema = z
   .object({

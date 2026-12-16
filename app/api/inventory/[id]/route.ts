@@ -1,3 +1,4 @@
+import { forbidden, requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
@@ -12,15 +13,15 @@ import { inventoryUpdateSchema } from "~/lib/validation/inventory";
  * GET   one inventory record
  * PATCH edit one inventory record
  *
- * Server-side rules:
- *   - quantities stay at zero or more (Zod and a database CHECK constraint);
- *   - reservedQuantity never exceeds confirmedQuantity, checked against the
- *     merged record because a patch can change only one side;
- *   - an inactive holder cannot add or confirm stock;
- *   - every accepted change writes an AuditLog row in the same transaction.
+ * Authorization:
+ *   - HOLDER: read and edit only records of its own holder.
+ *   - ADMIN:  read any record. Edits are not allowed here.
+ *   - ENGINEER: 403 for every method.
  *
- * SECURITY: there is no session, so any caller can edit any holder's stock.
- * Do not expose this route publicly.
+ * Server-side rules stay in force: non-negative quantities, reserved never
+ * above confirmed (checked on the merged record), no stock change at an
+ * inactive holder, and an audit row for every accepted change. The name of
+ * the person who checked the stock is taken from the session, not the body.
  */
 
 export const runtime = "nodejs";
@@ -44,6 +45,18 @@ type RouteContext = { params: Promise<{ id: string }> };
 
 export async function GET(_request: Request, context: RouteContext) {
   try {
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
+
+    if (user.role !== "HOLDER" && user.role !== "ADMIN") {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "Only holder and administrator accounts can read inventory records.",
+      );
+    }
+
     const params = await context.params;
     const parsedId = idSchema.safeParse(params.id);
     if (!parsedId.success) return validationFailure(parsedId.error);
@@ -58,6 +71,10 @@ export async function GET(_request: Request, context: RouteContext) {
       return apiFailure(404, "NOT_FOUND", "The inventory record was not found.");
     }
 
+    if (user.role === "HOLDER" && item.holderId !== user.holderId) {
+      return forbidden("A holder can only read its own inventory.");
+    }
+
     return apiSuccess(toInventoryResponse(item, 90));
   } catch (error) {
     return handleRouteError(error);
@@ -66,6 +83,25 @@ export async function GET(_request: Request, context: RouteContext) {
 
 export async function PATCH(request: Request, context: RouteContext) {
   try {
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
+
+    if (user.role !== "HOLDER") {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "Only the owning holder account can change stock records.",
+      );
+    }
+    if (!user.holderId || !user.holder) {
+      return apiFailure(
+        403,
+        "FORBIDDEN",
+        "This holder account has no holder linked. Ask an administrator to link it.",
+      );
+    }
+
     const params = await context.params;
     const parsedId = idSchema.safeParse(params.id);
     if (!parsedId.success) return validationFailure(parsedId.error);
@@ -97,6 +133,10 @@ export async function PATCH(request: Request, context: RouteContext) {
 
     if (!current) {
       return apiFailure(404, "NOT_FOUND", "The inventory record was not found.");
+    }
+
+    if (current.holderId !== user.holderId) {
+      return forbidden("A holder can only edit its own inventory.");
     }
 
     if (!current.holder.active) {
@@ -157,10 +197,7 @@ export async function PATCH(request: Request, context: RouteContext) {
             ? { reservedQuantity: input.reservedQuantity }
             : {}),
           ...(input.lastVerifiedAt !== undefined
-            ? { lastVerifiedAt: input.lastVerifiedAt }
-            : {}),
-          ...(input.lastVerifiedBy !== undefined
-            ? { lastVerifiedBy: input.lastVerifiedBy }
+            ? { lastVerifiedAt: input.lastVerifiedAt, lastVerifiedBy: user.name }
             : {}),
         },
         select: inventorySelect,
@@ -171,6 +208,7 @@ export async function PATCH(request: Request, context: RouteContext) {
           action: "inventory.updated",
           entityType: "InventoryItem",
           entityId: item.id,
+          actorId: user.id,
           summary: `Inventory item ${item.designation} updated for holder ${current.holder.code} (${changed.join(", ")}).`,
           metadata: {
             changed,
@@ -206,6 +244,7 @@ export async function PATCH(request: Request, context: RouteContext) {
             action: "inventory.verified",
             entityType: "InventoryItem",
             entityId: item.id,
+            actorId: user.id,
             summary: `Physical check recorded for inventory item ${item.designation} at holder ${current.holder.code}.`,
             metadata: {
               lastVerifiedAt: item.lastVerifiedAt

@@ -14,18 +14,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { PrismaClient } from "@prisma/client";
-
-try {
-  process.loadEnvFile(".env");
-} catch {
-  // .env is optional. Variables can come from the shell.
-}
-
-const BASE_URL = (
-  process.env.TEST_BASE_URL ??
-  process.env.API_BASE_URL ??
-  "http://localhost:3000"
-).replace(/\/$/, "");
+import {
+  BASE_URL,
+  apiClient,
+  cleanupIdentities,
+  createIdentity,
+} from "./helpers/auth.mjs";
 
 const RUN = Date.now().toString(36).toUpperCase();
 const RUN_DIGITS = RUN.replace(/[^0-9]/g, "").padStart(4, "7").slice(-4);
@@ -40,23 +34,15 @@ const created = {
   holderCodes: [],
   inventoryIds: [],
   requestIds: [],
-  userId: null,
+  userIds: [],
+  authUserIds: [],
+  auditEntityIds: [],
 };
 
-async function api(path, init = {}) {
-  const response = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
-  });
-  const text = await response.text();
-  let body = null;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    body = { raw: text };
-  }
-  return { status: response.status, body, text };
-}
+const api = apiClient();
+let holderApi;
+let inactiveHolderApi;
+let engineerApi;
 
 await (async () => {
   try {
@@ -103,34 +89,35 @@ before(async () => {
   created.holderIds.push(inactive.id);
   created.holderCodes.push(HOLDER_CODE_INACTIVE);
 
-  const user = await db.user.upsert({
-    where: { email: EMAIL },
-    update: {},
-    create: { email: EMAIL, name: "Workflow Test", role: "ENGINEER" },
-    select: { id: true },
+  const activeAccount = await createIdentity(db, {
+    email: `workflow.holder+${RUN.toLowerCase()}@spareaid.invalid`,
+    name: "Workflow Holder",
+    role: "HOLDER",
+    holderId: active.id,
   });
-  created.userId = user.id;
+  const inactiveAccount = await createIdentity(db, {
+    email: `workflow.inactive+${RUN.toLowerCase()}@spareaid.invalid`,
+    name: "Workflow Inactive Holder",
+    role: "HOLDER",
+    holderId: inactive.id,
+  });
+  const engineerAccount = await createIdentity(db, {
+    email: EMAIL,
+    name: "Workflow Engineer",
+    role: "ENGINEER",
+  });
+  for (const account of [activeAccount, inactiveAccount, engineerAccount]) {
+    created.userIds.push(account.user.id);
+    created.authUserIds.push(account.authUser.id);
+  }
+  created.userId = engineerAccount.user.id;
+  holderApi = activeAccount.api;
+  inactiveHolderApi = inactiveAccount.api;
+  engineerApi = engineerAccount.api;
 });
 
 after(async () => {
-  const entityIds = [...created.inventoryIds, ...created.requestIds, ...created.holderIds];
-  if (entityIds.length > 0) {
-    await db.auditLog.deleteMany({ where: { entityId: { in: entityIds } } });
-  }
-  if (created.requestIds.length > 0) {
-    await db.reservation.deleteMany({ where: { requestId: { in: created.requestIds } } });
-    await db.verificationRequest.deleteMany({ where: { requestId: { in: created.requestIds } } });
-    await db.spareRequest.deleteMany({ where: { id: { in: created.requestIds } } });
-  }
-  if (created.inventoryIds.length > 0) {
-    await db.inventoryItem.deleteMany({ where: { id: { in: created.inventoryIds } } });
-  }
-  if (created.holderIds.length > 0) {
-    await db.holder.deleteMany({ where: { id: { in: created.holderIds } } });
-  }
-  if (created.userId) {
-    await db.user.deleteMany({ where: { id: created.userId } });
-  }
+  await cleanupIdentities(db, created);
   await db.$disconnect();
 });
 
@@ -151,7 +138,7 @@ describe("holder registration (POST /api/holders)", () => {
   });
 
   it("lists holders without private fields", async () => {
-    const res = await api("/api/holders");
+    const res = await holderApi("/api/holders");
     assert.equal(res.status, 200, res.text);
     assert.ok(Array.isArray(res.body.data));
     for (const field of ["contactName", "contactEmail", "phone", "latitude", "longitude", "notes"]) {
@@ -185,8 +172,16 @@ describe("holder registration (POST /api/holders)", () => {
     assert.equal(audits.length, 1);
     assert.equal(audits[0].action, "holder.registered");
 
-    // The created holder can take stock at once.
-    const stock = await api("/api/inventory", {
+    // The created holder can take stock at once through its linked account.
+    const tokenHolderAccount = await createIdentity(db, {
+      email: `workflow.tokenholder+${RUN.toLowerCase()}@spareaid.invalid`,
+      name: "Token Holder Account",
+      role: "HOLDER",
+      holderId: res.body.data.id,
+    });
+    created.userIds.push(tokenHolderAccount.user.id);
+    created.authUserIds.push(tokenHolderAccount.authUser.id);
+    const stock = await tokenHolderAccount.api("/api/inventory", {
       method: "POST",
       body: JSON.stringify({
         holderCode: code,
@@ -205,7 +200,7 @@ describe("holder registration (POST /api/holders)", () => {
 
 describe("inventory create, list and filter", () => {
   it("creates an inventory record with dimensions and freshness", async () => {
-    const res = await api("/api/inventory", {
+    const res = await holderApi("/api/inventory", {
       method: "POST",
       body: JSON.stringify({
         holderCode: HOLDER_CODE_MAIN,
@@ -236,15 +231,15 @@ describe("inventory create, list and filter", () => {
   });
 
   it("lists and filters by holderCode and search, and never leaks private fields", async () => {
-    const byHolder = await api(`/api/inventory?holderCode=${encodeURIComponent(HOLDER_CODE_MAIN)}&pageSize=100`);
+    const byHolder = await holderApi(`/api/inventory?holderCode=${encodeURIComponent(HOLDER_CODE_MAIN)}&pageSize=100`);
     assert.equal(byHolder.status, 200, byHolder.text);
     assert.ok(byHolder.body.data.some((i) => i.id === firstItemId));
 
-    const bySearch = await api(`/api/inventory?search=${encodeURIComponent("Workflow Maker")}&pageSize=100`);
+    const bySearch = await holderApi(`/api/inventory?search=${encodeURIComponent("Workflow Maker")}&pageSize=100`);
     assert.equal(bySearch.status, 200, bySearch.text);
     assert.ok(bySearch.body.data.some((i) => i.id === firstItemId));
 
-    const byCondition = await api(`/api/inventory?holderCode=${encodeURIComponent(HOLDER_CODE_MAIN)}&condition=USED&pageSize=100`);
+    const byCondition = await holderApi(`/api/inventory?holderCode=${encodeURIComponent(HOLDER_CODE_MAIN)}&condition=USED&pageSize=100`);
     assert.equal(byCondition.status, 200, byCondition.text);
     assert.equal(byCondition.body.data.some((i) => i.id === firstItemId), false);
 
@@ -254,7 +249,7 @@ describe("inventory create, list and filter", () => {
   });
 
   it("filters needsCheck=true to stale records only of this holder", async () => {
-    const res = await api(`/api/inventory?holderCode=${encodeURIComponent(HOLDER_CODE_MAIN)}&needsCheck=true&pageSize=100`);
+    const res = await holderApi(`/api/inventory?holderCode=${encodeURIComponent(HOLDER_CODE_MAIN)}&needsCheck=true&pageSize=100`);
     assert.equal(res.status, 200, res.text);
     assert.ok(res.body.data.some((i) => i.id === firstItemId));
     for (const item of res.body.data) {
@@ -264,7 +259,7 @@ describe("inventory create, list and filter", () => {
 
   it("rejects invalid dimensions", async () => {
     for (const bad of [{ boreMm: 0 }, { widthMm: -5 }, { outerDiameterMm: 5001 }, { boreMm: 2.5 }]) {
-      const res = await api("/api/inventory", {
+      const res = await holderApi("/api/inventory", {
         method: "POST",
         body: JSON.stringify({
           holderCode: HOLDER_CODE_MAIN,
@@ -282,7 +277,7 @@ describe("inventory create, list and filter", () => {
   });
 
   it("rejects invalid quantities", async () => {
-    const neg = await api("/api/inventory", {
+    const neg = await holderApi("/api/inventory", {
       method: "POST",
       body: JSON.stringify({
         holderCode: HOLDER_CODE_MAIN,
@@ -295,7 +290,7 @@ describe("inventory create, list and filter", () => {
     });
     assert.equal(neg.status, 422, neg.text);
 
-    const tooReserved = await api("/api/inventory", {
+    const tooReserved = await holderApi("/api/inventory", {
       method: "POST",
       body: JSON.stringify({
         holderCode: HOLDER_CODE_MAIN,
@@ -309,8 +304,8 @@ describe("inventory create, list and filter", () => {
     assert.equal(tooReserved.status, 422, tooReserved.text);
   });
 
-  it("rejects stock for a missing holder with 404", async () => {
-    const res = await api("/api/inventory", {
+  it("rejects stock aimed at another or missing holder with 403", async () => {
+    const res = await holderApi("/api/inventory", {
       method: "POST",
       body: JSON.stringify({
         holderCode: "NO-0000",
@@ -321,12 +316,12 @@ describe("inventory create, list and filter", () => {
         reservedQuantity: 0,
       }),
     });
-    assert.equal(res.status, 404, res.text);
-    assert.equal(res.body.error.code, "NOT_FOUND");
+    assert.equal(res.status, 403, res.text);
+    assert.equal(res.body.error.code, "FORBIDDEN");
   });
 
   it("rejects stock for an inactive holder with 409", async () => {
-    const res = await api("/api/inventory", {
+    const res = await inactiveHolderApi("/api/inventory", {
       method: "POST",
       body: JSON.stringify({
         holderCode: HOLDER_CODE_INACTIVE,
@@ -343,7 +338,7 @@ describe("inventory create, list and filter", () => {
 
 describe("inventory edit (PATCH /api/inventory/[id])", () => {
   it("updates quantity and condition, and writes audit rows", async () => {
-    const res = await api(`/api/inventory/${firstItemId}`, {
+    const res = await holderApi(`/api/inventory/${firstItemId}`, {
       method: "PATCH",
       body: JSON.stringify({ recordedQuantity: 9, confirmedQuantity: 9, condition: "USED" }),
     });
@@ -363,7 +358,7 @@ describe("inventory edit (PATCH /api/inventory/[id])", () => {
   });
 
   it("records a physical check and clears the stale mark", async () => {
-    const res = await api(`/api/inventory/${firstItemId}`, {
+    const res = await holderApi(`/api/inventory/${firstItemId}`, {
       method: "PATCH",
       body: JSON.stringify({ lastVerifiedAt: new Date().toISOString() }),
     });
@@ -379,7 +374,7 @@ describe("inventory edit (PATCH /api/inventory/[id])", () => {
 
   it("rejects reserved > confirmed against the merged record", async () => {
     // Stored: confirmed 9, reserved 1. Lowering confirmed to 0 must fail.
-    const res = await api(`/api/inventory/${firstItemId}`, {
+    const res = await holderApi(`/api/inventory/${firstItemId}`, {
       method: "PATCH",
       body: JSON.stringify({ confirmedQuantity: 0 }),
     });
@@ -389,13 +384,13 @@ describe("inventory edit (PATCH /api/inventory/[id])", () => {
   });
 
   it("rejects a negative quantity and a future verification date", async () => {
-    const neg = await api(`/api/inventory/${firstItemId}`, {
+    const neg = await holderApi(`/api/inventory/${firstItemId}`, {
       method: "PATCH",
       body: JSON.stringify({ recordedQuantity: -3 }),
     });
     assert.equal(neg.status, 422, neg.text);
 
-    const future = await api(`/api/inventory/${firstItemId}`, {
+    const future = await holderApi(`/api/inventory/${firstItemId}`, {
       method: "PATCH",
       body: JSON.stringify({ lastVerifiedAt: new Date(Date.now() + 86400000).toISOString() }),
     });
@@ -403,7 +398,7 @@ describe("inventory edit (PATCH /api/inventory/[id])", () => {
   });
 
   it("returns 404 for a missing record", async () => {
-    const res = await api("/api/inventory/cdoesnotexist0000000000000", {
+    const res = await holderApi("/api/inventory/cdoesnotexist0000000000000", {
       method: "PATCH",
       body: JSON.stringify({ recordedQuantity: 1 }),
     });
@@ -426,7 +421,7 @@ describe("inventory edit (PATCH /api/inventory/[id])", () => {
     });
     created.inventoryIds.push(idle.id);
 
-    const res = await api(`/api/inventory/${idle.id}`, {
+    const res = await inactiveHolderApi(`/api/inventory/${idle.id}`, {
       method: "PATCH",
       body: JSON.stringify({ recordedQuantity: 5 }),
     });
@@ -436,14 +431,13 @@ describe("inventory edit (PATCH /api/inventory/[id])", () => {
 
 describe("request creation with dimensions, then immediate matching", () => {
   it("stores dimensions on a request and returns them in the read-back", async () => {
-    const res = await api("/api/requests", {
+    const res = await engineerApi("/api/requests", {
       method: "POST",
       body: JSON.stringify({
         designation: "6205-2RS",
         manufacturer: "Workflow Maker",
         quantity: 2,
         urgency: "PLANNED_MAINTENANCE",
-        requesterEmail: EMAIL,
         boreMm: 25,
         outerDiameterMm: 52,
         widthMm: 15,
@@ -455,8 +449,9 @@ describe("request creation with dimensions, then immediate matching", () => {
     assert.equal(req.boreMm, 25);
     assert.equal(req.outerDiameterMm, 52);
     assert.equal(req.widthMm, 15);
+    assert.equal(req.requester.email, EMAIL);
 
-    const read = await api(`/api/requests?designation=${encodeURIComponent("6205-2RS")}&pageSize=100`);
+    const read = await engineerApi(`/api/requests?designation=${encodeURIComponent("6205-2RS")}&pageSize=100`);
     assert.equal(read.status, 200, read.text);
     const found = read.body.data.find((r) => r.id === req.id);
     assert.ok(found, "the created request must be readable");
@@ -464,13 +459,12 @@ describe("request creation with dimensions, then immediate matching", () => {
   });
 
   it("rejects invalid dimensions on the request", async () => {
-    const res = await api("/api/requests", {
+    const res = await engineerApi("/api/requests", {
       method: "POST",
       body: JSON.stringify({
         designation: "6205-2RS",
         quantity: 1,
         urgency: "STOCK_TOP_UP",
-        requesterEmail: EMAIL,
         boreMm: 0,
       }),
     });
@@ -479,7 +473,7 @@ describe("request creation with dimensions, then immediate matching", () => {
 
   it("matches immediately after creating the request and the stock record", async () => {
     const requestId = created.requestIds[0];
-    const res = await api(`/api/requests/${requestId}/matches`);
+    const res = await engineerApi(`/api/requests/${requestId}/matches`);
     assert.equal(res.status, 200, res.text);
     const data = res.body.data;
     assert.equal(data.request.dimensions.boreMm, 25);
@@ -501,13 +495,12 @@ describe("request creation with dimensions, then immediate matching", () => {
   });
 
   it("leaves dimensions null when not stated, and T1 is blocked", async () => {
-    const res = await api("/api/requests", {
+    const res = await engineerApi("/api/requests", {
       method: "POST",
       body: JSON.stringify({
         designation: "6205-2RS",
         quantity: 1,
         urgency: "STOCK_TOP_UP",
-        requesterEmail: EMAIL,
       }),
     });
     assert.equal(res.status, 201, res.text);
@@ -515,7 +508,7 @@ describe("request creation with dimensions, then immediate matching", () => {
     created.requestIds.push(req.id);
     assert.equal(req.boreMm, null);
 
-    const matches = await api(`/api/requests/${req.id}/matches`);
+    const matches = await engineerApi(`/api/requests/${req.id}/matches`);
     assert.equal(matches.status, 200, matches.text);
     const t1 = matches.body.data.tiers.matches.filter((c) => c.tier === "T1");
     assert.equal(t1.length, 0, "a request without dimensions cannot reach T1");

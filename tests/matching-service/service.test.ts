@@ -249,7 +249,11 @@ describe("service: acknowledgement", () => {
     const { matches, audits } = service({
       inventory: [inventoryRow({ id: "inv-9", designation: "6205-ZZ" })],
     });
-    const data = await matches.acknowledgeMatches("req-1", { note: "Accepted for line 4." });
+    const data = await matches.acknowledgeMatches("req-1", {
+      note: "Accepted for line 4.",
+      acknowledgedBy: "engineer@example.invalid",
+      acknowledgedByUserId: "user-1",
+    });
 
     const accepted = data.tiers.matches.find((candidate) => candidate.tier === "T3");
     assert.ok(accepted);
@@ -262,6 +266,8 @@ describe("service: acknowledgement", () => {
     assert.equal(audits[0].requestReference, "SR-TEST0001");
     assert.deepEqual(audits[0].tiers, ["inv-9"]);
     assert.equal(audits[0].note, "Accepted for line 4.");
+    assert.equal(audits[0].acknowledgedBy, "engineer@example.invalid");
+    assert.equal(audits[0].acknowledgedByUserId, "user-1");
   });
 
   it("9b. a stored acknowledgement keeps T3 accepted on a later read", async () => {

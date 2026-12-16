@@ -2,18 +2,20 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   Bell,
   Check,
   ChevronDown,
   ChevronRight,
+  LogOut,
   Menu,
   Search,
   X,
 } from "lucide-react";
-import { navItems, routeLabels } from "@/lib/app-nav";
+import { initialsOf, navItemsForRole, roleLabel, routeLabels } from "@/lib/app-nav";
 import { demoActivity, demoRequests } from "@/lib/spareaid-data";
+import type { ShellUser } from "@/components/navigation/shell-user";
 
 type Crumb = { label: string; href: string };
 
@@ -38,12 +40,31 @@ function useCrumbs(): Crumb[] {
   }, [pathname]);
 }
 
-export function AppTopbar({ onOpenMenu }: { onOpenMenu: () => void }) {
+export function AppTopbar({
+  user,
+  onOpenMenu,
+}: {
+  user: ShellUser;
+  onOpenMenu: () => void;
+}) {
   const crumbs = useCrumbs();
+  const router = useRouter();
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState<"notifications" | "profile" | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  async function handleSignOut() {
+    setSigningOut(true);
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      setMenu(null);
+      router.replace("/login");
+      router.refresh();
+    }
+  }
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -70,7 +91,7 @@ export function AppTopbar({ onOpenMenu }: { onOpenMenu: () => void }) {
 
   const results = useMemo(() => {
     const term = query.trim().toLowerCase();
-    const navMatches = navItems.filter(
+    const navMatches = navItemsForRole(user.role).filter(
       (item) =>
         !term ||
         item.label.toLowerCase().includes(term) ||
@@ -84,7 +105,7 @@ export function AppTopbar({ onOpenMenu }: { onOpenMenu: () => void }) {
     );
 
     return { navMatches, requestMatches: requestMatches.slice(0, 4) };
-  }, [query]);
+  }, [query, user.role]);
 
   const current = crumbs[crumbs.length - 1];
 
@@ -221,10 +242,10 @@ export function AppTopbar({ onOpenMenu }: { onOpenMenu: () => void }) {
               className="flex h-9 items-center gap-2 border border-charcoal/20 pl-1 pr-2 text-left transition-colors hover:border-charcoal"
             >
               <span aria-hidden="true" className="flex h-7 w-7 items-center justify-center bg-charcoal font-mono text-[9px] tracking-label text-ivory">
-                DE
+                {initialsOf(user.name)}
               </span>
               <span className="hidden font-mono text-[9px] uppercase tracking-label text-charcoal lg:inline">
-                Demo Engineer
+                {user.name}
               </span>
               <ChevronDown
                 aria-hidden="true"
@@ -242,15 +263,19 @@ export function AppTopbar({ onOpenMenu }: { onOpenMenu: () => void }) {
                   className="fixed inset-0 z-10 cursor-default"
                   onClick={() => setMenu(null)}
                 />
-                <div className="absolute right-0 z-20 mt-2 w-[min(88vw,260px)] border border-charcoal/20 bg-white">
+                <div className="absolute right-0 z-20 mt-2 w-[min(88vw,280px)] border border-charcoal/20 bg-white">
                   <div className="border-b border-charcoal/15 px-4 py-3">
-                    <p className="text-[13px] text-charcoal">Demo Engineer</p>
+                    <p className="text-[13px] text-charcoal">{user.name}</p>
+                    <p className="mt-0.5 break-all font-mono text-[9px] tracking-label text-charcoal/45">
+                      {user.email}
+                    </p>
                     <p className="mt-0.5 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-                      Maintenance Engineer
+                      {roleLabel(user.role)}
+                      {user.holder ? ` · ${user.holder.code}` : ""}
                     </p>
                     <p className="mt-2 inline-flex items-center gap-1.5 border border-safety-ink/40 bg-safety/10 px-1.5 py-0.5 font-mono text-[8px] uppercase tracking-label text-safety-ink">
                       <Check aria-hidden="true" className="h-2.5 w-2.5" />
-                      Demo session
+                      Signed in · Supabase Auth
                     </p>
                   </div>
                   <ul className="py-1">
@@ -270,6 +295,15 @@ export function AppTopbar({ onOpenMenu }: { onOpenMenu: () => void }) {
                       </li>
                     ))}
                   </ul>
+                  <button
+                    type="button"
+                    onClick={() => void handleSignOut()}
+                    disabled={signingOut}
+                    className="flex w-full items-center justify-between border-t border-charcoal/15 px-4 py-2.5 text-left font-mono text-[9px] uppercase tracking-label text-charcoal/70 transition-colors hover:bg-ivory hover:text-charcoal disabled:cursor-not-allowed disabled:text-charcoal/35"
+                  >
+                    {signingOut ? "Signing out" : "Sign out"}
+                    <LogOut aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
+                  </button>
                 </div>
               </>
             ) : null}

@@ -17,6 +17,7 @@
     "test:api": "node --test tests/api.integration.test.mjs",
     "test:api:matching": "node --test tests/api.matching.test.mjs",
     "test:api:workflow": "node --test tests/api.inventory-workflow.test.mjs",
+    "test:api:auth": "node --test tests/api.auth-security.test.mjs",
     "test:api-errors": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/api-errors.test.ts",
     "test:matching-service": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching-service/service.test.ts",
     "test:matching": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/dev.test.ts",
@@ -27,6 +28,8 @@
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
+    "@supabase/ssr": "^0.5.2",
+    "@supabase/supabase-js": "^2.120.1",
     "lucide-react": "^0.469.0",
     "next": "15.1.6",
     "react": "19.0.0",

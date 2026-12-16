@@ -1,4 +1,5 @@
-import { requireAdminToken } from "~/lib/admin-auth";
+import { requireAdmin } from "~/lib/admin-auth";
+import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { handleRouteError } from "~/lib/route-error";
@@ -7,16 +8,18 @@ import { holderRegistrationSchema } from "~/lib/validation/holder";
 /**
  * /api/holders
  *
- * GET  list holders for the inventory holder picker
- * POST register one holder
+ * GET  list holders with public fields only
+ * POST register one holder (administrative)
  *
- * The list returns only public fields: no contact name, contact email, phone,
- * coordinates or notes.
+ * GET:
+ *   - ADMIN:  all holders
+ *   - HOLDER: only its own holder
+ *   - ENGINEER / no session: 403 / 401
+ *   Private fields (contact name, contact email, phone, coordinates, notes)
+ *   are never selected.
  *
- * POST is an administrative write. Authentication does not exist in this
- * milestone, so the route is closed unless `ADMIN_TOKEN` is set and the caller
- * sends the same value in `x-admin-token`. This keeps an administrative
- * operation off the public internet until real authentication exists.
+ * POST accepts the ADMIN_TOKEN header or an authenticated ADMIN session.
+ * Holder accounts cannot register holders.
  */
 
 export const runtime = "nodejs";
@@ -50,14 +53,42 @@ function validationFailure(error: {
 
 export async function GET() {
   try {
-    const db = getDb();
-    const holders = await db.holder.findMany({
-      select: holderSelect,
-      orderBy: [{ active: "desc" }, { code: "asc" }],
-      take: 300,
-    });
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
 
-    return apiSuccess(holders, { meta: { total: holders.length } });
+    const db = getDb();
+
+    if (user.role === "ADMIN") {
+      const holders = await db.holder.findMany({
+        select: holderSelect,
+        orderBy: [{ active: "desc" }, { code: "asc" }],
+        take: 300,
+      });
+      return apiSuccess(holders, { meta: { total: holders.length } });
+    }
+
+    if (user.role === "HOLDER") {
+      if (!user.holderId) {
+        return apiFailure(
+          403,
+          "FORBIDDEN",
+          "This holder account has no holder linked. Ask an administrator to link it.",
+        );
+      }
+      const holders = await db.holder.findMany({
+        where: { id: user.holderId },
+        select: holderSelect,
+        take: 1,
+      });
+      return apiSuccess(holders, { meta: { total: holders.length } });
+    }
+
+    return apiFailure(
+      403,
+      "FORBIDDEN",
+      "Only holder and administrator accounts can list holders.",
+    );
   } catch (error) {
     return handleRouteError(error);
   }
@@ -65,8 +96,8 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
-    const denied = requireAdminToken(request);
-    if (denied) return denied;
+    const admin = await requireAdmin(request);
+    if (!admin.ok) return admin.response;
 
     const json = await readJsonBody(request);
     if (!json.ok) return json.response;
@@ -100,8 +131,9 @@ export async function POST(request: Request) {
           action: "holder.registered",
           entityType: "Holder",
           entityId: holder.id,
+          actorId: admin.actorId,
           summary: `Holder ${holder.code} registered as ${holder.name}.`,
-          metadata: { code: holder.code, active: holder.active },
+          metadata: { code: holder.code, active: holder.active, via: admin.via },
         },
       });
 

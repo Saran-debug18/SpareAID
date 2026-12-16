@@ -67,14 +67,24 @@ export type MatchService = {
   getMatches(requestId: string): Promise<MatchesDto>;
   acknowledgeMatches(
     requestId: string,
-    input: { note?: string },
+    input: {
+      note?: string;
+      /** Email of the authenticated engineer who acknowledged T3. */
+      acknowledgedBy: string;
+      /** SpareAid User id of that engineer, for the audit actor. */
+      acknowledgedByUserId?: string;
+    },
   ): Promise<MatchesDto>;
 };
 
-function acknowledgeByRequest(row: RequestRow, note: string | undefined, at: Date) {
+function acknowledgeByRequest(
+  acknowledgedBy: string,
+  note: string | undefined,
+  at: Date,
+) {
   return {
     acknowledged: true as const,
-    acknowledgedBy: row.requester.email,
+    acknowledgedBy,
     acknowledgedAt: at.toISOString(),
     ...(note ? { note } : {}),
   };
@@ -220,12 +230,26 @@ export function createMatchService(
       );
     },
 
-    async acknowledgeMatches(requestId: string, input: { note?: string }) {
+    async acknowledgeMatches(
+      requestId: string,
+      input: {
+        note?: string;
+        acknowledgedBy: string;
+        acknowledgedByUserId?: string;
+      },
+    ) {
+      if (!input.acknowledgedBy || input.acknowledgedBy.trim().length === 0) {
+        throw new Error("acknowledgeMatches needs the authenticated engineer's email.");
+      }
       const request = await repository.findRequest(requestId);
       if (!request) throw new MatchRequestNotFoundError(requestId);
 
       const at = clock();
-      const acknowledgement = acknowledgeByRequest(request, input.note, at);
+      const acknowledgement = acknowledgeByRequest(
+        input.acknowledgedBy,
+        input.note,
+        at,
+      );
       const dto = await run(requestId, acknowledgement);
 
       const acknowledged = dto.tiers.matches.filter(
@@ -236,6 +260,7 @@ export function createMatchService(
         requestId: request.id,
         requestReference: request.reference,
         acknowledgedBy: acknowledgement.acknowledgedBy,
+        acknowledgedByUserId: input.acknowledgedByUserId ?? null,
         note: input.note ?? null,
         candidateCount: acknowledged.length,
         tiers: acknowledged.map((candidate) => candidate.inventoryItemId),

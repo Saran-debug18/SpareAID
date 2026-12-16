@@ -40,7 +40,6 @@ export const inventoryCreateSchema = z
     confirmedQuantity: quantitySchema.default(0),
     reservedQuantity: quantitySchema.default(0),
     lastVerifiedAt: lastVerifiedAtSchema.optional(),
-    lastVerifiedBy: z.string().trim().max(120).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -87,7 +86,6 @@ export const inventoryUpdateSchema = z
     confirmedQuantity: quantitySchema.optional(),
     reservedQuantity: quantitySchema.optional(),
     lastVerifiedAt: lastVerifiedAtSchema.optional(),
-    lastVerifiedBy: z.string().trim().max(120).optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {

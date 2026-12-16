@@ -1,3 +1,4 @@
+import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { handleRouteError } from "~/lib/route-error";
@@ -13,15 +14,16 @@ import {
  * /api/requests/[id]/matches
  *
  * GET  classify eligible stock against one persisted request
- * POST the same, with an explicit engineer acknowledgement of T3 differences
+ * POST the same, with the signed-in engineer's acknowledgement of T3 differences
  *
- * Read-only matching. No stock is reserved, no holder is contacted and no
- * cross-reference record is created. T4 is returned separately and never
- * ranked. Holder contact details, coordinates and bin locations are not part
- * of the response.
+ * Authorization:
+ *   - The owning ENGINEER can read and acknowledge its own request.
+ *   - ADMIN can read and acknowledge any request.
+ *   - Another engineer's request gives 403. HOLDER gives 403. No session: 401.
  *
- * SECURITY: there is no authentication in this milestone, so the POST records
- * the request's requester email as the acknowledging engineer.
+ * The acknowledgement identity is the authenticated session user, never an
+ * email supplied by the request or the body. Holder contact details,
+ * coordinates and bin locations are not part of the response.
  */
 
 export const runtime = "nodejs";
@@ -60,6 +62,53 @@ function serviceFailure(error: unknown) {
   return handleRouteError(error);
 }
 
+type RequestAccess =
+  | { ok: true }
+  | { ok: false; response: ReturnType<typeof apiFailure> };
+
+async function authorizeRequest(requestId: string): Promise<RequestAccess> {
+  const auth = await requireSession();
+  if (!auth.ok) return { ok: false, response: auth.response };
+  const user = auth.user;
+
+  if (user.role !== "ENGINEER" && user.role !== "ADMIN") {
+    return {
+      ok: false,
+      response: apiFailure(
+        403,
+        "FORBIDDEN",
+        "Only engineer and administrator accounts can access request matching.",
+      ),
+    };
+  }
+
+  const db = getDb();
+  const request = await db.spareRequest.findUnique({
+    where: { id: requestId },
+    select: { id: true, requesterId: true },
+  });
+
+  if (!request) {
+    return {
+      ok: false,
+      response: apiFailure(404, "NOT_FOUND", "No spare request exists with this id."),
+    };
+  }
+
+  if (user.role === "ENGINEER" && request.requesterId !== user.id) {
+    return {
+      ok: false,
+      response: apiFailure(
+        403,
+        "FORBIDDEN",
+        "An engineer can only access its own requests.",
+      ),
+    };
+  }
+
+  return { ok: true };
+}
+
 export async function GET(request: Request, context: RouteContext) {
   try {
     const { id } = await context.params;
@@ -69,6 +118,9 @@ export async function GET(request: Request, context: RouteContext) {
     const url = new URL(request.url);
     const query = matchQuerySchema.safeParse(Object.fromEntries(url.searchParams));
     if (!query.success) return validationFailure(query.error);
+
+    const access = await authorizeRequest(params.data.id);
+    if (!access.ok) return access.response;
 
     const db = getDb();
     const service = createMatchService(createPrismaMatchRepository(db), {
@@ -95,6 +147,15 @@ export async function POST(request: Request, context: RouteContext) {
     const params = requestIdParamsSchema.safeParse({ id });
     if (!params.success) return validationFailure(params.error);
 
+    // Authenticate and authorize before reading the body, so an unauthenticated
+    // caller always receives 401 and a foreign caller always receives 403.
+    const auth = await requireSession();
+    if (!auth.ok) return auth.response;
+    const user = auth.user;
+
+    const access = await authorizeRequest(params.data.id);
+    if (!access.ok) return access.response;
+
     const json = await readJsonBody(request);
     if (!json.ok) return json.response;
 
@@ -106,6 +167,8 @@ export async function POST(request: Request, context: RouteContext) {
 
     const data = await service.acknowledgeMatches(params.data.id, {
       note: body.data.note,
+      acknowledgedBy: user.email,
+      acknowledgedByUserId: user.id,
     });
 
     return apiSuccess(data, {

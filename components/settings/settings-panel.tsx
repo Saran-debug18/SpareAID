@@ -12,7 +12,30 @@ type Prefs = {
   digest: boolean;
 };
 
-export function SettingsPanel() {
+const roleLabels: Record<string, string> = {
+  ENGINEER: "Maintenance engineer",
+  HOLDER: "Holder account",
+  ADMIN: "Administrator",
+  COORDINATOR: "Coordinator",
+};
+
+function initials(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "SA";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+export function SettingsPanel({
+  user,
+}: {
+  user: {
+    name: string;
+    email: string;
+    role: string;
+    holder: { code: string; name: string } | null;
+  };
+}) {
   const [prefs, setPrefs] = useState<Prefs>({
     verification: true,
     expiry: true,
@@ -44,28 +67,28 @@ export function SettingsPanel() {
       <Panel
         className="lg:col-span-5"
         title="Profile"
-        meta="Read-only in the demo"
+        meta="From the signed-in session"
         bodyClassName="p-0"
       >
         <div className="flex items-center gap-3 border-b border-charcoal/10 px-4 py-4">
           <span className="flex h-12 w-12 items-center justify-center border border-charcoal/25 bg-charcoal font-mono text-[12px] tracking-label text-ivory">
-            DE
+            {initials(user.name)}
           </span>
-          <div>
-            <p className="text-[15px] text-charcoal">Demo Engineer</p>
-            <p className="mt-0.5 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-              Maintenance Engineer
+          <div className="min-w-0">
+            <p className="truncate text-[15px] text-charcoal">{user.name}</p>
+            <p className="mt-0.5 break-all font-mono text-[9px] tracking-label text-charcoal/45">
+              {user.email}
             </p>
           </div>
         </div>
 
         <dl className="divide-y divide-charcoal/10">
           {[
-            ["Name", "Demo Engineer"],
-            ["Role", "Maintenance Engineer"],
-            ["Site", "Site A / Maintenance"],
-            ["Access", "Engineer · demo role"],
-            ["Environment", "Demo · no live data"],
+            ["Name", user.name],
+            ["Email", user.email],
+            ["Role", roleLabels[user.role] ?? user.role],
+            ["Holder", user.holder ? `${user.holder.code} · ${user.holder.name}` : "Not linked"],
+            ["Sign-in", "Supabase Auth · secure session cookie"],
           ].map(([label, value]) => (
             <div
               key={label}
@@ -74,13 +97,13 @@ export function SettingsPanel() {
               <dt className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
                 {label}
               </dt>
-              <dd className="text-right text-[12px] text-charcoal">{value}</dd>
+              <dd className="break-all text-right text-[12px] text-charcoal">{value}</dd>
             </div>
           ))}
         </dl>
 
         <p className="border-t border-charcoal/15 px-4 py-2.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/35">
-          No account system, password or session exists in this build.
+          Passwords and sessions are held by Supabase Auth, never in the SpareAid database. Role and holder links are changed by an administrator only.
         </p>
       </Panel>
 
@@ -152,8 +175,8 @@ export function SettingsPanel() {
 
       <Panel
         className="lg:col-span-12"
-        title="Demo environment"
-        meta="Frontend milestone"
+        title="Environment"
+        meta="What is live and what is not"
         bodyClassName="p-4 sm:p-5"
       >
         <div className="grid gap-4 lg:grid-cols-3">
@@ -165,8 +188,9 @@ export function SettingsPanel() {
               lib/spareaid-data.ts
             </p>
             <p className="mt-2 text-[11px] leading-relaxed text-charcoal/55">
-              Typed mock records, separate from the screens. A later backend can replace
-              this module without a UI rewrite.
+              Accounts, sessions, inventory and spare requests use Supabase Auth and
+              PostgreSQL. Dashboard, verification and reservation screens still use
+              illustrative records.
             </p>
           </div>
           <div>
@@ -174,8 +198,8 @@ export function SettingsPanel() {
               Not connected
             </p>
             <p className="mt-1.5 text-[11px] leading-relaxed text-charcoal/55">
-              Database, authentication, Telegram, file parsing and reservations are not
-              live. All holder answers are simulated.
+              Telegram, file parsing and reservations are not live. All holder answers on
+              the verification screen are simulated.
             </p>
           </div>
           <div>

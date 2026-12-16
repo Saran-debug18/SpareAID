@@ -19,6 +19,7 @@ export async function fetchApi<T>(
   const headerList = await headers();
   const host = headerList.get("x-forwarded-host") ?? headerList.get("host");
   const protocol = headerList.get("x-forwarded-proto") ?? "http";
+  const cookie = headerList.get("cookie");
 
   if (!host) {
     return {
@@ -32,8 +33,12 @@ export async function fetchApi<T>(
   try {
     const response = await fetch(`${protocol}://${host}${path}`, {
       cache: "no-store",
-      headers: { accept: "application/json", ...(init.headers ?? {}) },
       ...init,
+      headers: {
+        accept: "application/json",
+        ...(cookie ? { cookie } : {}),
+        ...(init.headers ?? {}),
+      },
     });
     const body = await response.json().catch(() => null);
 
