@@ -4,7 +4,9 @@ import { btn } from "@/components/app/button-styles";
 import { StatusPill } from "@/components/app/status-pill";
 import { AttributeTable } from "@/components/matching/attribute-table";
 import { RequestVerificationButton } from "@/components/matching/request-verification-button";
+import { ReserveStockPanel } from "@/components/matching/reserve-stock-panel";
 import { tierMeta } from "@/components/matching/tier-meta";
+import type { ReservationRecord } from "@/components/reservations/types";
 import type { CandidateDto } from "@/src/lib/matching-service/dto";
 
 function conditionLabel(condition: string): string {
@@ -89,17 +91,28 @@ export function MatchCard({
   position,
   acknowledged = false,
   requestId,
+  requestQuantity,
+  reservations = [],
   onVerificationChanged,
+  onReservationChanged,
 }: {
   candidate: CandidateDto;
   position?: number;
   acknowledged?: boolean;
   requestId?: string;
+  requestQuantity?: number;
+  reservations?: ReservationRecord[];
   onVerificationChanged?: () => Promise<void>;
+  onReservationChanged?: () => Promise<void>;
 }) {
   const meta = tierMeta[candidate.tier];
   const unverified = candidate.tier === "T4";
-  const short = candidate.availability.availableQuantity <= 0;
+  const canReserve =
+    Boolean(requestId && onReservationChanged) &&
+    (candidate.tier === "T1" ||
+      candidate.tier === "T2" ||
+      (candidate.tier === "T3" && acknowledged));
+  const short = candidate.availability.remainingReservableQuantity <= 0;
   const stale = candidate.freshness.stale;
 
   return (
@@ -141,14 +154,17 @@ export function MatchCard({
 
         <div className="text-right">
           <p className="font-display text-2xl leading-none tracking-tightest">
-            {candidate.availability.availableQuantity}
+            {candidate.availability.remainingReservableQuantity}
             <span className="ml-1 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
               pcs
             </span>
           </p>
           <p className="mt-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-            confirmed {candidate.availability.confirmedQuantity} · reserved{" "}
-            {candidate.availability.reservedQuantity}
+            reported {candidate.availability.reportedQuantity} · verified{" "}
+            {candidate.availability.physicallyVerifiedQuantity !== null
+              ? candidate.availability.physicallyVerifiedQuantity
+              : "none"}{" "}
+            · reserved {candidate.availability.reservedQuantity}
           </p>
         </div>
       </header>
@@ -204,12 +220,15 @@ export function MatchCard({
           </div>
           <div className="flex items-baseline justify-between gap-3">
             <dt className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              Availability
+              Physically verified
             </dt>
             <dd className="font-mono text-[9px] uppercase tracking-label text-charcoal/60">
-              {candidate.freshness.confirmedAvailability
-                ? "Physically checked"
-                : "Not confirmed"}
+              {candidate.availability.physicallyVerifiedQuantity !== null &&
+              candidate.freshness.confirmedAvailability
+                ? `${candidate.availability.physicallyVerifiedQuantity} pcs (checked)`
+                : candidate.availability.physicallyVerifiedQuantity !== null
+                  ? `${candidate.availability.physicallyVerifiedQuantity} pcs (stale)`
+                  : "Not verified (reported only)"}
             </dd>
           </div>
         </dl>
@@ -261,6 +280,19 @@ export function MatchCard({
           </p>
         ) : null}
       </div>
+
+      {canReserve && requestId && onReservationChanged ? (
+        <ReserveStockPanel
+          requestId={requestId}
+          inventoryItemId={candidate.inventoryItemId}
+          requestedQuantity={requestQuantity ?? 1}
+          remainingReservable={candidate.availability.remainingReservableQuantity}
+          physicallyVerifiedQuantity={candidate.availability.physicallyVerifiedQuantity}
+          tier={candidate.tier}
+          reservations={reservations}
+          onChanged={onReservationChanged}
+        />
+      ) : null}
 
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-charcoal/15 bg-ivory/40 px-4 py-2.5 sm:px-5">
         <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">

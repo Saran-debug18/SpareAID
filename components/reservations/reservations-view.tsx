@@ -1,85 +1,232 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Clock3, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { Check, Clock3, RefreshCw, Search, TriangleAlert, X } from "lucide-react";
 import { EmptyState } from "@/components/app/empty-state";
 import { Panel } from "@/components/app/panel";
 import { StatusPill, type PillTone } from "@/components/app/status-pill";
 import {
-  demoReservations,
-  formatHold,
+  formatCountdown,
   reservationStatusLabel,
-  type Reservation,
+  shortTimestamp,
+  type ReservationRecord,
   type ReservationStatus,
-} from "@/lib/spareaid-data";
+} from "@/components/reservations/types";
 
-type FilterId = "all" | ReservationStatus;
+type FilterId = "all" | "ACTIVE" | "COMPLETED" | "EXPIRED" | "CANCELLED";
 
-const filterOrder: FilterId[] = ["all", "active", "completed", "expired", "released"];
+const filterOrder: FilterId[] = [
+  "all",
+  "ACTIVE",
+  "COMPLETED",
+  "EXPIRED",
+  "CANCELLED",
+];
 
 const statusTone: Record<ReservationStatus, PillTone> = {
-  active: "solid",
-  completed: "neutral",
-  expired: "negative",
-  released: "muted",
+  ACTIVE: "solid",
+  COMPLETED: "positive",
+  EXPIRED: "negative",
+  CANCELLED: "muted",
+  RELEASED: "muted",
 };
 
 const statusOrder: Record<ReservationStatus, number> = {
-  active: 0,
-  completed: 1,
-  expired: 2,
-  released: 3,
+  ACTIVE: 0,
+  COMPLETED: 1,
+  EXPIRED: 2,
+  CANCELLED: 3,
+  RELEASED: 4,
 };
 
-function expiryLabel(reservation: Reservation) {
-  if (reservation.status === "active") {
-    return reservation.minutesLeft <= 0
-      ? "Expired now"
-      : `In ${formatHold(reservation.minutesLeft)}`;
+function verificationBadgeLabel(reservation: ReservationRecord): string {
+  if (reservation.physicallyVerifiedAtReservation) {
+    return "Physically verified";
   }
-  if (reservation.status === "expired") {
-    return `Expired ${formatHold(reservation.minutesLeft)} ago`;
-  }
-  return reservation.expiresAt;
+  return "Holder-reported stock";
 }
 
-export function ReservationsView() {
+export function ReservationsView({
+  initialReservations,
+  userRole,
+  loadError,
+}: {
+  initialReservations: ReservationRecord[];
+  userRole: string;
+  loadError: string | null;
+}) {
+  const [items, setItems] = useState<ReservationRecord[]>(initialReservations);
   const [filter, setFilter] = useState<FilterId>("all");
+  const [query, setQuery] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [workingId, setWorkingId] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(loadError);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const expiredSyncRef = useRef<Set<string>>(new Set());
 
-  const counts = useMemo(() => {
-    const map = { all: demoReservations.length } as Record<FilterId, number>;
-    for (const reservation of demoReservations) {
-      map[reservation.status] = (map[reservation.status] ?? 0) + 1;
+  const canCancel = userRole === "ENGINEER" || userRole === "ADMIN";
+  const canComplete =
+    userRole === "HOLDER" || userRole === "ADMIN" || userRole === "COORDINATOR";
+  const isHolder = userRole === "HOLDER";
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      const response = await fetch("/api/reservations?page=1&pageSize=100", {
+        cache: "no-store",
+        headers: { accept: "application/json" },
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok || !body || body.data === null) {
+        setFetchError(
+          body?.error?.message ?? "The reservation register could not be loaded.",
+        );
+        return;
+      }
+      setItems(body.data as ReservationRecord[]);
+      setFetchError(null);
+    } catch {
+      setFetchError("The reservation API could not be reached.");
+    } finally {
+      setLoading(false);
     }
-    return map;
   }, []);
 
+  const hasActive = useMemo(
+    () => items.some((item) => item.status === "ACTIVE"),
+    [items],
+  );
+
+  useEffect(() => {
+    if (!hasActive) return;
+    const timer = setInterval(() => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      const justExpired = items.some(
+        (item) =>
+          item.status === "ACTIVE" &&
+          new Date(item.expiresAt).getTime() <= currentNow &&
+          !expiredSyncRef.current.has(item.id),
+      );
+      if (justExpired) {
+        for (const item of items) {
+          if (
+            item.status === "ACTIVE" &&
+            new Date(item.expiresAt).getTime() <= currentNow
+          ) {
+            expiredSyncRef.current.add(item.id);
+          }
+        }
+        void refresh();
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hasActive, items, refresh]);
+
+  const counts = useMemo(() => {
+    const map: Record<FilterId, number> = {
+      all: items.length,
+      ACTIVE: 0,
+      COMPLETED: 0,
+      EXPIRED: 0,
+      CANCELLED: 0,
+    };
+    for (const item of items) {
+      if (item.status in map) {
+        map[item.status as Exclude<FilterId, "all">] += 1;
+      }
+    }
+    return map;
+  }, [items]);
+
   const rows = useMemo(() => {
-    const base =
-      filter === "all"
-        ? demoReservations
-        : demoReservations.filter((reservation) => reservation.status === filter);
-    return [...base].sort((a, b) => {
-      if (a.status !== b.status) return statusOrder[a.status] - statusOrder[b.status];
-      return b.minutesLeft - a.minutesLeft;
+    const term = query.trim().toLowerCase();
+    const filtered = items.filter((item) => {
+      if (filter !== "all" && item.status !== filter) return false;
+      if (!term) return true;
+      return [
+        item.reference,
+        item.request.reference,
+        item.inventoryItem.designation,
+        item.holder.code,
+        item.holder.name,
+        item.engineer.name,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(term);
     });
-  }, [filter]);
+    return [...filtered].sort((a, b) => {
+      if (a.status !== b.status) return statusOrder[a.status] - statusOrder[b.status];
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }, [items, filter, query]);
+
+  async function runAction(id: string, action: "cancel" | "complete") {
+    setWorkingId(id);
+    setFetchError(null);
+    setNotice(null);
+    try {
+      const response = await fetch(
+        `/api/reservations/${encodeURIComponent(id)}/${action}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        },
+      );
+      const body = await response.json().catch(() => null);
+      if (!response.ok || !body || body.data === null) {
+        setFetchError(
+          body?.error?.message ??
+            `Could not ${action} reservation. No stock state was altered.`,
+        );
+        await refresh();
+        return;
+      }
+      const updated = body.data as ReservationRecord;
+      setNotice(
+        action === "cancel"
+          ? `Cancelled ${updated.reference}; ${updated.quantity} pcs returned to reservable stock.`
+          : `Marked ${updated.reference} completed; ${updated.quantity} pcs deducted from stock.`,
+      );
+      await refresh();
+    } catch {
+      setFetchError("The reservation API could not be reached.");
+    } finally {
+      setWorkingId(null);
+    }
+  }
 
   return (
     <Panel
-      title="Reservation register"
-      meta="Holds on demo stock · 4 h hold window"
+      title={isHolder ? "Incoming inventory reservations" : "Reservation register"}
+      meta="Live PostgreSQL · 30-minute hold window · transactional expiry"
       bodyClassName="p-0"
       action={
-        <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-          {rows.length} shown
+        <span className="flex items-center gap-3">
+          <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+            {loading ? "Refreshing…" : `${rows.length} shown`}
+          </span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void refresh()}
+            className="inline-flex items-center gap-1.5 border border-charcoal/20 px-2.5 py-1 font-mono text-[9px] uppercase tracking-label text-charcoal/65 transition-colors hover:border-charcoal hover:text-charcoal disabled:opacity-40"
+          >
+            <RefreshCw aria-hidden="true" className="h-3 w-3" />
+            Refresh
+          </button>
         </span>
       }
     >
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-charcoal/10 px-3 py-2.5 sm:px-4">
+      <div className="flex flex-wrap items-center gap-2 border-b border-charcoal/10 px-3 py-2.5 sm:px-4">
         {filterOrder.map((id) => {
           const isActive = filter === id;
-          const label = id === "all" ? "All" : reservationStatusLabel(id);
+          const label =
+            id === "all" ? "All" : reservationStatusLabel(id as ReservationStatus);
           return (
             <button
               key={id}
@@ -99,32 +246,78 @@ export function ReservationsView() {
             </button>
           );
         })}
+        <div className="relative min-w-[10rem] flex-1">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-charcoal/35"
+          />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search reference, designation, request, or holder"
+            aria-label="Search reservations"
+            className="w-full border border-charcoal/20 bg-white py-1.5 pl-8 pr-2.5 text-[12px] text-charcoal placeholder:text-charcoal/35 focus:border-charcoal focus:outline-none"
+          />
+        </div>
       </div>
+
+      {notice ? (
+        <p
+          role="status"
+          className="border-b border-charcoal/10 bg-ivory/60 px-4 py-2 font-mono text-[9px] uppercase tracking-label text-charcoal/70"
+        >
+          {notice}
+        </p>
+      ) : null}
+      {fetchError ? (
+        <p
+          role="alert"
+          className="border-b border-safety-ink/35 bg-safety/[0.07] px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-safety-ink"
+        >
+          {fetchError}
+        </p>
+      ) : null}
 
       {rows.length === 0 ? (
         <div className="p-4 sm:p-5">
           <EmptyState
-            title="No reservation in this state"
-            copy="Choose another filter. Expired holds stay visible so the record is complete."
+            title={items.length === 0 ? "No reservations yet" : "No reservations match"}
+            copy={
+              items.length === 0
+                ? isHolder
+                  ? "No engineer has reserved stock from your holder yet. Active holds and history will appear here."
+                  : "Open a spare request's match results and reserve stock from an eligible T1, T2, or acknowledged T3 card."
+                : "Try another status filter or clear your search query."
+            }
+            action={
+              items.length === 0 && !isHolder ? (
+                <Link
+                  href="/requests"
+                  className="font-mono text-[9px] uppercase tracking-label text-safety-ink underline underline-offset-4"
+                >
+                  Open requests
+                </Link>
+              ) : undefined
+            }
           />
         </div>
       ) : (
         <>
           <div className="hidden overflow-x-auto xl:block">
-            <table className="w-full min-w-[860px] border-collapse text-left">
+            <table className="w-full min-w-[960px] border-collapse text-left">
               <caption className="sr-only">
-                Demo reservations with created and expiry timestamps.
+                Live reservations with stock accounting, expiry countdown, and lifecycle actions.
               </caption>
               <thead>
                 <tr className="border-b border-charcoal/20 bg-ivory/70">
                   {[
-                    "Reservation",
-                    "Part designation",
-                    "Holder",
+                    "Reservation / Request",
+                    "Part / Stock basis",
+                    isHolder ? "Engineer / Request" : "Holder",
                     "Qty",
-                    "Created",
                     "Expiry",
                     "Status",
+                    "Action",
                   ].map((heading, index) => (
                     <th
                       key={heading}
@@ -140,80 +333,177 @@ export function ReservationsView() {
               </thead>
               <tbody className="divide-y divide-charcoal/10">
                 {rows.map((reservation) => {
-                  const expiringSoon =
-                    reservation.status === "active" && reservation.minutesLeft <= 60;
-                  const expired = reservation.status === "expired";
+                  const active = reservation.status === "ACTIVE";
+                  const msLeft = Math.max(
+                    0,
+                    new Date(reservation.expiresAt).getTime() - nowMs,
+                  );
+                  const expiringSoon = active && msLeft <= 10 * 60 * 1000;
                   const pct = Math.max(
                     0,
-                    Math.min(100, (reservation.minutesLeft / reservation.holdMinutes) * 100),
+                    Math.min(
+                      100,
+                      (msLeft / (reservation.holdMinutes * 60 * 1000)) * 100,
+                    ),
                   );
+                  const isExpired = reservation.status === "EXPIRED";
 
                   return (
                     <tr
                       key={reservation.id}
                       className={`transition-colors hover:bg-ivory/60 ${
-                        expired
-                          ? "bg-charcoal/[0.04]"
+                        isExpired
+                          ? "bg-charcoal/[0.03]"
                           : expiringSoon
                             ? "bg-safety/[0.05]"
                             : ""
                       }`}
                     >
                       <td className="px-4 py-3 pl-5 align-top">
-                        <p className="font-mono text-[10px] uppercase tracking-label">
-                          {reservation.id}
+                        <p className="font-mono text-[10px] uppercase tracking-label text-charcoal">
+                          {reservation.reference}
                         </p>
-                        <p className="mt-1 font-mono text-[9px] uppercase tracking-label text-charcoal/40">
-                          {reservation.requestId}
+                        <p className="mt-1 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                          {isHolder ? (
+                            reservation.request.reference
+                          ) : (
+                            <Link
+                              href={`/requests/${encodeURIComponent(reservation.request.id)}/matches`}
+                              className="underline decoration-charcoal/25 underline-offset-4 hover:text-safety-ink"
+                            >
+                              {reservation.request.reference}
+                            </Link>
+                          )}
+                          {reservation.matchTier ? ` · ${reservation.matchTier}` : ""}
+                        </p>
+                        <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
+                          {shortTimestamp(reservation.createdAt)}
                         </p>
                       </td>
+
                       <td className="px-4 py-3 align-top">
                         <p className="font-display text-lg uppercase leading-none tracking-wide">
-                          {reservation.designation}
+                          {reservation.inventoryItem.designation}
+                        </p>
+                        <p className="mt-1 font-mono text-[9px] uppercase tracking-label text-charcoal/50">
+                          {reservation.inventoryItem.manufacturer} ·{" "}
+                          {reservation.inventoryItem.condition}
+                        </p>
+                        <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/45">
+                          {verificationBadgeLabel(reservation)}
+                          {reservation.t3Acknowledged ? " · T3 accepted" : ""}
                         </p>
                       </td>
-                      <td className="px-4 py-3 align-top text-[12px] text-charcoal/65">
-                        {reservation.holder}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums">
-                        {String(reservation.quantity).padStart(2, "0")}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 align-top font-mono text-[9px] uppercase tracking-label text-charcoal/50">
-                        {reservation.createdAt}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 align-top">
-                        <p
-                          className={`font-mono text-[9px] uppercase tracking-label ${
-                            expired
-                              ? "text-charcoal line-through decoration-charcoal/40"
-                              : expiringSoon
-                                ? "text-safety-ink"
-                                : "text-charcoal/60"
-                          }`}
-                        >
-                          {expiryLabel(reservation)}
-                        </p>
-                        <p className="mt-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-                          {reservation.expiresAt}
-                        </p>
-                        {reservation.status === "active" ? (
-                          <div className="mt-1.5 h-1 w-24 bg-charcoal/10">
-                            <div
-                              className="h-full bg-safety"
-                              style={{ width: `${pct}%` }}
-                            />
+
+                      <td className="px-4 py-3 align-top text-[12px] text-charcoal/70">
+                        {isHolder ? (
+                          <div>
+                            <p className="font-medium text-charcoal">
+                              {reservation.engineer.name}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                              {reservation.request.urgency.replaceAll("_", " ")}
+                              {reservation.request.machineLine
+                                ? ` · ${reservation.request.machineLine}`
+                                : ""}
+                            </p>
                           </div>
-                        ) : null}
+                        ) : (
+                          <div>
+                            <p className="font-medium text-charcoal">
+                              {reservation.holder.code} · {reservation.holder.name}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[9px] uppercase tracking-label text-charcoal/45">
+                              Remaining reservable:{" "}
+                              {reservation.inventoryItem.remainingReservableQuantity} pcs
+                            </p>
+                          </div>
+                        )}
                       </td>
-                      <td className="px-4 py-3 pr-5 align-top text-right">
+
+                      <td className="whitespace-nowrap px-4 py-3 align-top font-mono text-[12px] tabular-nums text-charcoal">
+                        {String(reservation.quantity).padStart(2, "0")} pcs
+                      </td>
+
+                      <td className="whitespace-nowrap px-4 py-3 align-top">
+                        {active ? (
+                          <div>
+                            <p
+                              className={`font-mono text-[10px] uppercase tracking-label ${
+                                expiringSoon ? "text-safety-ink" : "text-charcoal"
+                              }`}
+                            >
+                              In {formatCountdown(reservation.expiresAt, nowMs)}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+                              {shortTimestamp(reservation.expiresAt)}
+                            </p>
+                            <div className="mt-1.5 h-1 w-24 bg-charcoal/10">
+                              <div
+                                className="h-full bg-safety"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <p className="font-mono text-[9px] uppercase tracking-label text-charcoal/50">
+                              {shortTimestamp(reservation.expiresAt)}
+                            </p>
+                            {reservation.completedAt ? (
+                              <p className="mt-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+                                Completed {shortTimestamp(reservation.completedAt)}
+                              </p>
+                            ) : reservation.cancelledAt ? (
+                              <p className="mt-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+                                Cancelled {shortTimestamp(reservation.cancelledAt)}
+                              </p>
+                            ) : reservation.expiredAt ? (
+                              <p className="mt-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+                                Stock released
+                              </p>
+                            ) : null}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="whitespace-nowrap px-4 py-3 align-top">
                         <StatusPill tone={statusTone[reservation.status]}>
                           {reservationStatusLabel(reservation.status)}
                         </StatusPill>
-                        {expired ? (
-                          <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/50">
-                            Stock released
-                          </p>
-                        ) : null}
+                      </td>
+
+                      <td className="whitespace-nowrap px-4 py-3 pr-5 align-top text-right">
+                        {active ? (
+                          <div className="inline-flex flex-wrap justify-end gap-1.5">
+                            {canComplete ? (
+                              <button
+                                type="button"
+                                disabled={workingId === reservation.id}
+                                onClick={() => void runAction(reservation.id, "complete")}
+                                className="inline-flex items-center gap-1 border border-charcoal bg-charcoal px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label text-ivory transition-colors hover:bg-charcoal/85 disabled:opacity-40"
+                              >
+                                <Check aria-hidden="true" className="h-3 w-3" />
+                                {workingId === reservation.id ? "Working…" : "Complete"}
+                              </button>
+                            ) : null}
+                            {canCancel ? (
+                              <button
+                                type="button"
+                                disabled={workingId === reservation.id}
+                                onClick={() => void runAction(reservation.id, "cancel")}
+                                className="inline-flex items-center gap-1 border border-charcoal/25 bg-white px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-label text-charcoal transition-colors hover:border-charcoal hover:bg-charcoal hover:text-ivory disabled:opacity-40"
+                              >
+                                <X aria-hidden="true" className="h-3 w-3" />
+                                {workingId === reservation.id ? "Working…" : "Cancel"}
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
+                            Closed
+                          </span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -224,28 +514,16 @@ export function ReservationsView() {
 
           <ul className="divide-y divide-charcoal/10 xl:hidden">
             {rows.map((reservation) => {
-              const expiringSoon =
-                reservation.status === "active" && reservation.minutesLeft <= 60;
-              const expired = reservation.status === "expired";
-              const pct = Math.max(
-                0,
-                Math.min(100, (reservation.minutesLeft / reservation.holdMinutes) * 100),
-              );
-
+              const active = reservation.status === "ACTIVE";
               return (
-                <li
-                  key={reservation.id}
-                  className={`px-4 py-3.5 ${
-                    expired ? "bg-charcoal/[0.04]" : expiringSoon ? "bg-safety/[0.05]" : ""
-                  }`}
-                >
+                <li key={reservation.id} className="px-4 py-3.5">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <p className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
-                        {reservation.id} · {reservation.requestId}
+                        {reservation.reference} · {reservation.request.reference}
                       </p>
                       <p className="mt-1 font-display text-xl uppercase leading-none tracking-wide">
-                        {reservation.designation}
+                        {reservation.inventoryItem.designation}
                       </p>
                     </div>
                     <StatusPill tone={statusTone[reservation.status]}>
@@ -253,23 +531,44 @@ export function ReservationsView() {
                     </StatusPill>
                   </div>
 
-                  <p className="mt-2 text-[11px] text-charcoal/55">
-                    {reservation.holder} · {reservation.quantity} pcs
+                  <p className="mt-2 text-[11px] text-charcoal/60">
+                    {isHolder
+                      ? `${reservation.engineer.name} · ${reservation.quantity} pcs`
+                      : `${reservation.holder.code} · ${reservation.quantity} pcs`}
+                    {" · "}
+                    {verificationBadgeLabel(reservation)}
                   </p>
 
-                  <div className="mt-2.5 border-t border-charcoal/10 pt-2">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/45">
-                        <Clock3 aria-hidden="true" className="h-2.5 w-2.5" />
-                        {expiryLabel(reservation)}
-                      </span>
-                      <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-                        {reservation.expiresAt}
-                      </span>
-                    </div>
-                    {reservation.status === "active" ? (
-                      <div className="mt-1.5 h-1 w-full bg-charcoal/10">
-                        <div className="h-full bg-safety" style={{ width: `${pct}%` }} />
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-charcoal/10 pt-2">
+                    <span className="flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/50">
+                      <Clock3 aria-hidden="true" className="h-2.5 w-2.5" />
+                      {active
+                        ? `Expires in ${formatCountdown(reservation.expiresAt, nowMs)}`
+                        : shortTimestamp(reservation.expiresAt)}
+                    </span>
+
+                    {active ? (
+                      <div className="flex gap-1.5">
+                        {canComplete ? (
+                          <button
+                            type="button"
+                            disabled={workingId === reservation.id}
+                            onClick={() => void runAction(reservation.id, "complete")}
+                            className="border border-charcoal bg-charcoal px-2.5 py-1 font-mono text-[8px] uppercase tracking-label text-ivory disabled:opacity-40"
+                          >
+                            Complete
+                          </button>
+                        ) : null}
+                        {canCancel ? (
+                          <button
+                            type="button"
+                            disabled={workingId === reservation.id}
+                            onClick={() => void runAction(reservation.id, "cancel")}
+                            className="border border-charcoal/25 px-2.5 py-1 font-mono text-[8px] uppercase tracking-label text-charcoal disabled:opacity-40"
+                          >
+                            Cancel
+                          </button>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>
@@ -283,10 +582,10 @@ export function ReservationsView() {
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-charcoal/15 px-3 py-2.5 sm:px-4">
         <p className="flex items-center gap-1.5 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/40">
           <TriangleAlert aria-hidden="true" className="h-3 w-3 text-safety-ink" />
-          Expired holds are never extended automatically. The stock returns to the holder.
+          Expired 30-minute holds release stock automatically and transactionally.
         </p>
         <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-          Demo data · no stock is held
+          Telegram not live · holder-reported stock distinguished from physically verified
         </p>
       </div>
     </Panel>

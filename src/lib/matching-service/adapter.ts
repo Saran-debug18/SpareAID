@@ -160,12 +160,16 @@ export function provenanceFor(
 }
 
 export function availabilityOf(row: InventoryRow): AvailabilityDto {
+  const remaining = availableQuantity(row);
   return {
     condition: row.condition,
     recordedQuantity: row.recordedQuantity,
+    reportedQuantity: row.recordedQuantity,
     confirmedQuantity: row.confirmedQuantity,
+    physicallyVerifiedQuantity: row.physicallyVerifiedQuantity ?? null,
     reservedQuantity: row.reservedQuantity,
-    availableQuantity: availableQuantity(row),
+    availableQuantity: remaining,
+    remainingReservableQuantity: remaining,
     unit: "pcs",
   };
 }

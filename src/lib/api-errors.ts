@@ -86,6 +86,21 @@ export function failureForError(error: unknown): ErrorFailure {
           message: "The record was not found.",
           details: null,
         };
+      case "P2034":
+        return {
+          status: 409,
+          code: "CONFLICT",
+          message: "The operation conflicted with a concurrent update. Retry the request.",
+          details: null,
+        };
+      case "P2024":
+      case "P2028":
+        return {
+          status: 503,
+          code: "SERVICE_UNAVAILABLE",
+          message: "The database is busy processing concurrent requests. Try again.",
+          details: null,
+        };
       case "P1001":
       case "P1002":
       case "P1008":

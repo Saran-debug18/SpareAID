@@ -257,7 +257,7 @@ export function InventoryBrowser({
               <caption className="sr-only">Live inventory with holder, dimensions, quantities and freshness.</caption>
               <thead>
                 <tr className="border-b border-charcoal/20 bg-ivory/70">
-                  {["Holder / designation", "Dimensions", "Recorded", "Confirmed", "Reserved", "Available", "Freshness", "Edit"].map((h, i) => (
+                  {["Holder / designation", "Dimensions", "Reported", "Verified qty", "Reserved", "Available", "Freshness", "Edit"].map((h, i) => (
                     <th key={h} scope="col" className={`whitespace-nowrap px-4 py-2.5 font-mono text-[9px] font-normal uppercase tracking-label text-charcoal/50 ${i === 0 ? "pl-5" : ""} ${i === 6 ? "" : ""} ${i === 7 ? "pr-5 text-right" : ""}`}>
                       {h}
                     </th>
@@ -284,7 +284,12 @@ export function InventoryBrowser({
                       {record.binLocation ? <span className="block text-charcoal/35">Bin {record.binLocation}</span> : null}
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums">{record.recordedQuantity}</td>
-                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums">{record.confirmedQuantity}</td>
+                    <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums">
+                      {record.physicallyVerifiedQuantity !== undefined &&
+                      record.physicallyVerifiedQuantity !== null
+                        ? record.physicallyVerifiedQuantity
+                        : "—"}
+                    </td>
                     <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] tabular-nums text-charcoal/50">{record.reservedQuantity}</td>
                     <td className="whitespace-nowrap px-4 py-3 align-top text-[12px] font-medium tabular-nums">{record.availableQuantity}</td>
                     <td className="whitespace-nowrap px-4 py-3 align-top"><FreshnessCell record={record} /></td>
@@ -330,8 +335,8 @@ export function InventoryBrowser({
                   ) : null}
                 </div>
                 <div className="mt-2.5 flex flex-wrap gap-x-5 gap-y-1">
-                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Recorded <span className="text-charcoal">{record.recordedQuantity}</span></span>
-                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Confirmed <span className="text-charcoal">{record.confirmedQuantity}</span></span>
+                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Reported <span className="text-charcoal">{record.recordedQuantity}</span></span>
+                  <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Verified <span className="text-charcoal">{record.physicallyVerifiedQuantity !== undefined && record.physicallyVerifiedQuantity !== null ? record.physicallyVerifiedQuantity : "—"}</span></span>
                   <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Reserved <span className="text-charcoal">{record.reservedQuantity}</span></span>
                   <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">Available <span className="text-charcoal">{record.availableQuantity}</span></span>
                 </div>

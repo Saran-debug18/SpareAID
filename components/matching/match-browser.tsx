@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDown, Lock, ShieldAlert } from "lucide-react";
 import { btn } from "@/components/app/button-styles";
 import { EmptyState } from "@/components/app/empty-state";
 import { StatusPill } from "@/components/app/status-pill";
 import { MatchCard } from "@/components/matching/match-card";
+import type { ReservationRecord } from "@/components/reservations/types";
 import type { CandidateDto, MatchesDto } from "@/src/lib/matching-service/dto";
 
 type LoadState = "idle" | "working" | "failed";
@@ -35,6 +36,7 @@ export function MatchBrowser({
   initial: MatchesDto;
 }) {
   const [data, setData] = useState<MatchesDto>(initial);
+  const [reservations, setReservations] = useState<ReservationRecord[]>([]);
   const [availableOnly, setAvailableOnly] = useState(false);
   const [hideUsed, setHideUsed] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
@@ -73,17 +75,49 @@ export function MatchBrowser({
     data.tiers.unverified.length +
     data.tiers.rejected.length;
 
-  async function reloadMatches() {
+  const loadReservations = useCallback(async () => {
     try {
       const response = await fetch(
-        `/api/requests/${encodeURIComponent(requestId)}/matches`,
+        `/api/reservations?requestId=${encodeURIComponent(requestId)}&pageSize=100`,
         { cache: "no-store", headers: { accept: "application/json" } },
       );
       const body = await response.json().catch(() => null);
-      if (!response.ok || !body || body.data === null) {
+      if (response.ok && Array.isArray(body?.data)) {
+        setReservations(body.data as ReservationRecord[]);
+      }
+    } catch {
+      /* ignore transient fetch failure; user action reloads */
+    }
+  }, [requestId]);
+
+  useEffect(() => {
+    void loadReservations();
+  }, [loadReservations]);
+
+  const reservationsByItem = useMemo(() => {
+    const map = new Map<string, ReservationRecord[]>();
+    for (const r of reservations) {
+      const list = map.get(r.inventoryItem.id) ?? [];
+      list.push(r);
+      map.set(r.inventoryItem.id, list);
+    }
+    return map;
+  }, [reservations]);
+
+  async function reloadMatches() {
+    try {
+      const [matchRes] = await Promise.all([
+        fetch(`/api/requests/${encodeURIComponent(requestId)}/matches`, {
+          cache: "no-store",
+          headers: { accept: "application/json" },
+        }),
+        loadReservations(),
+      ]);
+      const body = await matchRes.json().catch(() => null);
+      if (!matchRes.ok || !body || body.data === null) {
         setAckError(
           body?.error?.message ??
-            "The check was saved but the match list could not be refreshed. Reload the page.",
+            "The state changed but the match list could not be refreshed. Reload the page.",
         );
         return;
       }
@@ -91,7 +125,7 @@ export function MatchBrowser({
       setAckError(null);
     } catch {
       setAckError(
-        "The check was saved but the match list could not be refreshed. Reload the page.",
+        "The state changed but the match list could not be refreshed. Reload the page.",
       );
     }
   }
@@ -232,7 +266,10 @@ export function MatchBrowser({
                       candidate={candidate}
                       position={candidate.rank ?? undefined}
                       requestId={requestId}
+                      requestQuantity={requestQuantity}
+                      reservations={reservationsByItem.get(candidate.inventoryItemId) ?? []}
                       onVerificationChanged={reloadMatches}
+                      onReservationChanged={reloadMatches}
                     />
                   ))
                 ) : (
@@ -276,7 +313,10 @@ export function MatchBrowser({
                   position={candidate.rank ?? undefined}
                   acknowledged
                   requestId={requestId}
+                  requestQuantity={requestQuantity}
+                  reservations={reservationsByItem.get(candidate.inventoryItemId) ?? []}
                   onVerificationChanged={reloadMatches}
+                  onReservationChanged={reloadMatches}
                 />
               ))}
             </div>

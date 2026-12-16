@@ -4,6 +4,7 @@ import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { handleRouteError } from "~/lib/route-error";
 import { createMatchService, MatchRequestNotFoundError, MatchServiceInputError } from "~/lib/matching-service/service";
 import { createPrismaMatchRepository } from "~/lib/matching-service/prisma-repository";
+import { expireOverdueReservations } from "~/lib/reservations/service";
 import {
   matchAcknowledgementSchema,
   matchQuerySchema,
@@ -123,6 +124,7 @@ export async function GET(request: Request, context: RouteContext) {
     if (!access.ok) return access.response;
 
     const db = getDb();
+    await expireOverdueReservations(db);
     const service = createMatchService(createPrismaMatchRepository(db), {
       staleAfterDays: query.data.staleAfterDays,
     });
@@ -163,6 +165,7 @@ export async function POST(request: Request, context: RouteContext) {
     if (!body.success) return validationFailure(body.error);
 
     const db = getDb();
+    await expireOverdueReservations(db);
     const service = createMatchService(createPrismaMatchRepository(db));
 
     const data = await service.acknowledgeMatches(params.data.id, {

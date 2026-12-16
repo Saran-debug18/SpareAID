@@ -36,9 +36,12 @@ export type InventoryRecord = {
   condition: PartCondition;
   binLocation: string | null;
   recordedQuantity: number;
+  reportedQuantity?: number;
   confirmedQuantity: number;
+  physicallyVerifiedQuantity?: number | null;
   reservedQuantity: number;
   availableQuantity: number;
+  remainingReservableQuantity?: number;
   recordedAt: string;
   lastVerifiedAt: string | null;
   createdAt: string;

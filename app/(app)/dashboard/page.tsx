@@ -8,11 +8,14 @@ import { btn } from "@/components/app/button-styles";
 import { getSessionUser } from "~/lib/auth";
 import { MetricStrip } from "@/components/dashboard/metric-strip";
 import { InventorySnapshot } from "@/components/dashboard/inventory-snapshot";
+import { LiveReservationsPanel } from "@/components/dashboard/live-reservations-panel";
 import { TelegramConnectPanel } from "@/components/dashboard/telegram-connect-panel";
 import { SourcingChart } from "@/components/dashboard/sourcing-chart";
 import { VerificationFeed } from "@/components/dashboard/verification-feed";
 import { RequestTable } from "@/components/requests/request-table";
+import type { ReservationRecord } from "@/components/reservations/types";
 import { demoRequests } from "@/lib/spareaid-data";
+import { fetchApi } from "~/lib/server-api";
 
 export const metadata: Metadata = {
   title: "Operations overview",
@@ -20,6 +23,9 @@ export const metadata: Metadata = {
 
 export default async function DashboardPage() {
   const user = await getSessionUser();
+  const reservationsResult = user
+    ? await fetchApi<ReservationRecord[]>("/api/reservations?page=1&pageSize=10")
+    : null;
 
   return (
     <div>
@@ -36,6 +42,18 @@ export default async function DashboardPage() {
       />
 
       <MetricStrip />
+
+      <div className="mt-4">
+        <LiveReservationsPanel
+          reservations={reservationsResult?.ok ? reservationsResult.data : []}
+          userRole={user?.role ?? "ENGINEER"}
+          errorMessage={
+            reservationsResult && !reservationsResult.ok
+              ? reservationsResult.message
+              : null
+          }
+        />
+      </div>
 
       <div className="mt-4">
         <Panel

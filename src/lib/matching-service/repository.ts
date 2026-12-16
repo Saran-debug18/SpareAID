@@ -41,6 +41,7 @@ export type InventoryRow = {
   condition: string;
   recordedQuantity: number;
   confirmedQuantity: number;
+  physicallyVerifiedQuantity?: number | null;
   reservedQuantity: number;
   recordedAt: Date;
   lastVerifiedAt: Date | null;

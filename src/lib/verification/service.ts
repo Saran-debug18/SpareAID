@@ -535,10 +535,13 @@ export async function finalizeVerificationResponse(
         ) {
           // Holder-confirmed stock. reservedQuantity is deliberately untouched:
           // Telegram never reserves or releases stock.
+          const verifiedQty =
+            input.outcome === "UNAVAILABLE" ? 0 : (quantity ?? 0);
           await tx.inventoryItem.update({
             where: { id: item.id },
             data: {
-              confirmedQuantity: input.outcome === "UNAVAILABLE" ? 0 : (quantity ?? 0),
+              confirmedQuantity: verifiedQty,
+              physicallyVerifiedQuantity: verifiedQty,
               lastVerifiedAt: now,
               lastVerifiedBy: verifiedBy,
             },

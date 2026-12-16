@@ -3,6 +3,11 @@ import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
 import { normalizeDesignation } from "~/lib/normalize";
+import {
+  expireOverdueReservations,
+  expireOverdueReservationsForItemTx,
+  ReservationServiceError,
+} from "~/lib/reservations/service";
 import { handleRouteError } from "~/lib/route-error";
 import { idSchema } from "~/lib/validation/common";
 import { inventoryUpdateSchema } from "~/lib/validation/inventory";
@@ -62,6 +67,7 @@ export async function GET(_request: Request, context: RouteContext) {
     if (!parsedId.success) return validationFailure(parsedId.error);
 
     const db = getDb();
+    await expireOverdueReservations(db, { inventoryItemId: parsedId.data });
     const item = await db.inventoryItem.findUnique({
       where: { id: parsedId.data },
       select: inventorySelect,
@@ -114,56 +120,89 @@ export async function PATCH(request: Request, context: RouteContext) {
 
     const input = parsed.data;
     const db = getDb();
-
-    const current = await db.inventoryItem.findUnique({
-      where: { id: parsedId.data },
-      select: {
-        id: true,
-        holderId: true,
-        designation: true,
-        manufacturer: true,
-        condition: true,
-        recordedQuantity: true,
-        confirmedQuantity: true,
-        reservedQuantity: true,
-        lastVerifiedAt: true,
-        holder: { select: { code: true, active: true } },
-      },
-    });
-
-    if (!current) {
-      return apiFailure(404, "NOT_FOUND", "The inventory record was not found.");
-    }
-
-    if (current.holderId !== user.holderId) {
-      return forbidden("A holder can only edit its own inventory.");
-    }
-
-    if (!current.holder.active) {
-      return apiFailure(
-        409,
-        "CONFLICT",
-        "This holder is inactive. Reactivate the holder before changing stock.",
-      );
-    }
-
-    const nextConfirmed = input.confirmedQuantity ?? current.confirmedQuantity;
-    const nextReserved = input.reservedQuantity ?? current.reservedQuantity;
-
-    if (nextReserved > nextConfirmed) {
-      return apiFailure(422, "VALIDATION_ERROR", "The request contains invalid fields.", [
-        {
-          path: "reservedQuantity",
-          message:
-            "Reserved quantity cannot be more than confirmed quantity. Lower the reservation first.",
-        },
-      ]);
-    }
-
+    const now = new Date();
     const changed = Object.keys(input).sort();
     const verifying = input.lastVerifiedAt !== undefined;
 
     const updated = await db.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT "id" FROM "InventoryItem" WHERE "id" = ${parsedId.data} FOR UPDATE
+      `;
+      await expireOverdueReservationsForItemTx(tx, parsedId.data, now);
+
+      const current = await tx.inventoryItem.findUnique({
+        where: { id: parsedId.data },
+        select: {
+          id: true,
+          holderId: true,
+          designation: true,
+          manufacturer: true,
+          condition: true,
+          recordedQuantity: true,
+          confirmedQuantity: true,
+          physicallyVerifiedQuantity: true,
+          reservedQuantity: true,
+          lastVerifiedAt: true,
+          holder: { select: { code: true, active: true } },
+        },
+      });
+
+      if (!current) {
+        throw new ReservationServiceError(
+          404,
+          "NOT_FOUND",
+          "The inventory record was not found.",
+        );
+      }
+
+      if (current.holderId !== user.holderId) {
+        throw new ReservationServiceError(
+          403,
+          "FORBIDDEN",
+          "A holder can only edit its own inventory.",
+        );
+      }
+
+      if (!current.holder.active) {
+        throw new ReservationServiceError(
+          409,
+          "CONFLICT",
+          "This holder is inactive. Reactivate the holder before changing stock.",
+        );
+      }
+
+      const activeAgg = await tx.reservation.aggregate({
+        where: { inventoryItemId: current.id, status: "ACTIVE" },
+        _sum: { quantity: true },
+      });
+      const activeReservedSum = activeAgg._sum.quantity ?? 0;
+
+      const nextConfirmed = input.confirmedQuantity ?? current.confirmedQuantity;
+      const nextReserved = input.reservedQuantity ?? current.reservedQuantity;
+
+      if (nextReserved < activeReservedSum) {
+        throw new ReservationServiceError(
+          409,
+          "CONFLICT",
+          `Reserved quantity cannot be set below active reservations (${activeReservedSum} pcs).`,
+        );
+      }
+
+      if (nextReserved > nextConfirmed) {
+        throw new ReservationServiceError(
+          422,
+          "VALIDATION_ERROR",
+          "The request contains invalid fields.",
+          [
+            {
+              path: "reservedQuantity",
+              message:
+                "Reserved quantity cannot be more than confirmed quantity. Lower the reservation first.",
+            },
+          ],
+        );
+      }
+
       const item = await tx.inventoryItem.update({
         where: { id: current.id },
         data: {
@@ -188,16 +227,23 @@ export async function PATCH(request: Request, context: RouteContext) {
           ...(input.condition !== undefined ? { condition: input.condition } : {}),
           ...(input.binLocation !== undefined ? { binLocation: input.binLocation } : {}),
           ...(input.recordedQuantity !== undefined
-            ? { recordedQuantity: input.recordedQuantity, recordedAt: new Date() }
+            ? { recordedQuantity: input.recordedQuantity, recordedAt: now }
             : {}),
           ...(input.confirmedQuantity !== undefined
-            ? { confirmedQuantity: input.confirmedQuantity }
+            ? {
+                confirmedQuantity: input.confirmedQuantity,
+                ...(verifying ? {} : { physicallyVerifiedQuantity: null }),
+              }
             : {}),
           ...(input.reservedQuantity !== undefined
             ? { reservedQuantity: input.reservedQuantity }
             : {}),
           ...(input.lastVerifiedAt !== undefined
-            ? { lastVerifiedAt: input.lastVerifiedAt, lastVerifiedBy: user.name }
+            ? {
+                lastVerifiedAt: input.lastVerifiedAt,
+                lastVerifiedBy: user.name,
+                physicallyVerifiedQuantity: nextConfirmed,
+              }
             : {}),
         },
         select: inventorySelect,
@@ -218,6 +264,7 @@ export async function PATCH(request: Request, context: RouteContext) {
               condition: current.condition,
               recordedQuantity: current.recordedQuantity,
               confirmedQuantity: current.confirmedQuantity,
+              physicallyVerifiedQuantity: current.physicallyVerifiedQuantity,
               reservedQuantity: current.reservedQuantity,
               lastVerifiedAt: current.lastVerifiedAt
                 ? current.lastVerifiedAt.toISOString()
@@ -229,6 +276,7 @@ export async function PATCH(request: Request, context: RouteContext) {
               condition: item.condition,
               recordedQuantity: item.recordedQuantity,
               confirmedQuantity: item.confirmedQuantity,
+              physicallyVerifiedQuantity: item.physicallyVerifiedQuantity,
               reservedQuantity: item.reservedQuantity,
               lastVerifiedAt: item.lastVerifiedAt
                 ? item.lastVerifiedAt.toISOString()
@@ -251,6 +299,7 @@ export async function PATCH(request: Request, context: RouteContext) {
                 ? item.lastVerifiedAt.toISOString()
                 : null,
               confirmedQuantity: item.confirmedQuantity,
+              physicallyVerifiedQuantity: item.physicallyVerifiedQuantity,
             },
           },
         });
@@ -259,8 +308,11 @@ export async function PATCH(request: Request, context: RouteContext) {
       return item;
     });
 
-    return apiSuccess(toInventoryResponse(updated, 90));
+    return apiSuccess(toInventoryResponse(updated, 90, now));
   } catch (error) {
+    if (error instanceof ReservationServiceError) {
+      return apiFailure(error.status, error.code, error.message, error.details);
+    }
     return handleRouteError(error);
   }
 }

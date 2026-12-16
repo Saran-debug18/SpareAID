@@ -64,9 +64,12 @@ export type HolderSummaryDto = {
 export type AvailabilityDto = {
   condition: string;
   recordedQuantity: number;
+  reportedQuantity: number;
   confirmedQuantity: number;
+  physicallyVerifiedQuantity: number | null;
   reservedQuantity: number;
   availableQuantity: number;
+  remainingReservableQuantity: number;
   unit: "pcs";
 };
 

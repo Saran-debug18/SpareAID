@@ -3,6 +3,7 @@ import { forbidden, requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
+import { expireOverdueReservations } from "~/lib/reservations/service";
 import {
   createInventoryItem,
   InventoryDuplicateError,
@@ -125,6 +126,12 @@ export async function GET(request: Request) {
       filters.length > 0 ? { AND: filters } : {};
 
     const db = getDb();
+    await expireOverdueReservations(
+      db,
+      user.role === "HOLDER" && user.holderId
+        ? { holderId: user.holderId }
+        : {},
+    );
     const [total, items] = await db.$transaction([
       db.inventoryItem.count({ where }),
       db.inventoryItem.findMany({

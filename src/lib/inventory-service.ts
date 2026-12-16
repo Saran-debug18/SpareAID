@@ -94,6 +94,7 @@ export async function createInventoryItem(
       binLocation: input.binLocation,
       recordedQuantity: input.recordedQuantity,
       confirmedQuantity: input.confirmedQuantity,
+      physicallyVerifiedQuantity: input.lastVerifiedAt ? input.confirmedQuantity : null,
       reservedQuantity: input.reservedQuantity,
       recordedAt: new Date(),
       lastVerifiedAt: input.lastVerifiedAt,

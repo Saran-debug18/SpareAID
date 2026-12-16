@@ -45,6 +45,7 @@ const inventorySelect = {
   condition: true,
   recordedQuantity: true,
   confirmedQuantity: true,
+  physicallyVerifiedQuantity: true,
   reservedQuantity: true,
   recordedAt: true,
   lastVerifiedAt: true,

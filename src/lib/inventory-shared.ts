@@ -23,6 +23,7 @@ export const inventorySelect = {
   binLocation: true,
   recordedQuantity: true,
   confirmedQuantity: true,
+  physicallyVerifiedQuantity: true,
   reservedQuantity: true,
   recordedAt: true,
   lastVerifiedAt: true,
@@ -78,9 +79,15 @@ export function toInventoryResponse(
   staleAfterDays: number,
   now: Date = new Date(),
 ) {
+  const remainingReservableQuantity = Math.max(
+    0,
+    item.confirmedQuantity - item.reservedQuantity,
+  );
   return {
     ...item,
-    availableQuantity: Math.max(0, item.confirmedQuantity - item.reservedQuantity),
+    reportedQuantity: item.recordedQuantity,
+    availableQuantity: remainingReservableQuantity,
+    remainingReservableQuantity,
     freshness: freshnessOf(item, now, staleAfterDays),
   };
 }

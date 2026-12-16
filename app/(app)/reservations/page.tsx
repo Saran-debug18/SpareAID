@@ -5,47 +5,83 @@ import { PageHead } from "@/components/app/page-head";
 import { btn } from "@/components/app/button-styles";
 import { DemoNote } from "@/components/app/empty-state";
 import { ReservationsView } from "@/components/reservations/reservations-view";
+import type { ReservationRecord } from "@/components/reservations/types";
+import { requirePageUser } from "~/lib/auth";
+import { fetchApi } from "~/lib/server-api";
 
 export const metadata: Metadata = {
   title: "Reservations",
 };
 
-export default function ReservationsPage() {
+export const dynamic = "force-dynamic";
+
+export default async function ReservationsPage() {
+  const user = await requirePageUser("/reservations");
+  const result = await fetchApi<ReservationRecord[]>(
+    "/api/reservations?page=1&pageSize=100",
+  );
+  const rows = result.ok ? result.data : [];
+
+  const activeCount = rows.filter((r) => r.status === "ACTIVE").length;
+  const completedCount = rows.filter((r) => r.status === "COMPLETED").length;
+  const expiredCount = rows.filter((r) => r.status === "EXPIRED").length;
+  const cancelledCount = rows.filter((r) => r.status === "CANCELLED").length;
+
+  const isHolder = user.role === "HOLDER";
+
   return (
     <div>
       <PageHead
-        eyebrow="Holds / Demo environment"
+        eyebrow="Holds / Live PostgreSQL / 30-minute window"
         title="RESERVATIONS"
-        description="A reservation holds confirmed stock for a short window. The expiry time is the important number."
+        description={
+          isHolder
+            ? "Incoming reservations holding stock at your linked facility. Mark active holds completed when parts are collected."
+            : "Active 30-minute holds and reservation history. Overdue holds expire automatically and return allocated units to reservable stock."
+        }
         actions={
-          <Link href="/requests/SR-2418/matches" className={btn.outline}>
-            Open match set
-          </Link>
+          isHolder ? (
+            <Link href="/inventory" className={btn.outline}>
+              Open inventory
+            </Link>
+          ) : (
+            <Link href="/requests" className={btn.outline}>
+              My requests
+            </Link>
+          )
         }
         meta={[
-          { label: "Active holds", value: "02" },
-          { label: "Expires under 2 h", value: "01" },
-          { label: "Expired", value: "02" },
-          { label: "Completed", value: "01" },
+          { label: "Active holds", value: result.ok ? String(activeCount).padStart(2, "0") : "—" },
+          { label: "Completed", value: result.ok ? String(completedCount).padStart(2, "0") : "—" },
+          { label: "Expired", value: result.ok ? String(expiredCount).padStart(2, "0") : "—" },
+          { label: "Cancelled", value: result.ok ? String(cancelledCount).padStart(2, "0") : "—" },
         ]}
       />
 
       <DemoNote className="mb-3" tone="accent">
-        DEMO — Reservation records are illustrative. No stock is held and no holder is
-        notified. Holds in this demo last 4 hours.
+        LIVE — Reservations are persisted in PostgreSQL with row-level stock locking.
+        Telegram physical confirmation is not live yet; holder-reported stock is never
+        labelled physically verified.
       </DemoNote>
 
-      <ReservationsView />
+      <ReservationsView
+        initialReservations={rows}
+        userRole={user.role}
+        loadError={result.ok ? null : result.message}
+      />
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-charcoal/15 pt-4">
         <p className="max-w-xl font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/40">
-          Status rules — Active: hold is valid. Completed: stock collected. Expired:
-          hold passed its time. Released: engineer cancelled the hold.
+          Status rules — Active: hold valid for 30 min. Completed: stock handed over and
+          deducted. Expired: window elapsed and stock released. Cancelled: engineer
+          released the hold early.
         </p>
-        <Link href="/requests/new" className={btn.solid}>
-          <Plus aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={2} />
-          Find a spare
-        </Link>
+        {!isHolder ? (
+          <Link href="/requests/new" className={btn.solid}>
+            <Plus aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={2} />
+            Find a spare
+          </Link>
+        ) : null}
       </div>
     </div>
   );

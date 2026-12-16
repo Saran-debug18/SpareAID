@@ -1,8 +1,7 @@
 // SpareAid database schema.
 //
-// Scope: storage foundation for accounts, inventory, requests, the spreadsheet
-// import review workflow and Telegram stock verification. Reservations are not
-// implemented in this schema or in the API routes yet.
+// Scope: storage foundation for accounts, inventory, requests, reservations,
+// the spreadsheet import review workflow and Telegram stock verification.
 //
 // Marketplace evidence for cross-references is intentionally absent. Do not add
 // fictional manufacturer equivalence records to this database.
@@ -102,6 +101,7 @@ enum ReservationStatus {
   ACTIVE
   COMPLETED
   EXPIRED
+  CANCELLED
   RELEASED
 }
 
@@ -146,6 +146,9 @@ model User {
   holder   Holder? @relation(fields: [holderId], references: [id], onDelete: SetNull)
 
   requests              SpareRequest[]
+  reservations          Reservation[]          @relation("EngineerReservations")
+  cancelledReservations Reservation[]          @relation("CancelledReservations")
+  completedReservations Reservation[]          @relation("CompletedReservations")
   auditLogs             AuditLog[]
   importBatches         InventoryImportBatch[] @relation("ImportBatchesUploaded")
   importReviews         InventoryImportRow[] @relation("ImportRowsReviewed")
@@ -209,9 +212,13 @@ model InventoryItem {
   condition              PartCondition @default(NEW)
   binLocation            String?       @db.VarChar(60)
 
-  recordedQuantity  Int @default(0)
-  confirmedQuantity Int @default(0)
-  reservedQuantity  Int @default(0)
+  recordedQuantity           Int  @default(0)
+  confirmedQuantity          Int  @default(0)
+  reservedQuantity           Int  @default(0)
+  /// Physically verified shelf quantity, set only by an explicit physical
+  /// verification (Telegram stock confirmation or explicit shelf count).
+  /// Remains NULL for holder-reported or imported stock.
+  physicallyVerifiedQuantity Int?
 
   /// When the holder last recorded the quantity.
   recordedAt     DateTime  @default(now())
@@ -313,6 +320,7 @@ model VerificationRequest {
   conversationUpdatedAt DateTime?
 
   response             VerificationResponse?
+  reservations         Reservation[]
 
   @@unique([requestId, holderId])
   @@index([status, expiresAt])
@@ -321,31 +329,51 @@ model VerificationRequest {
   @@index([status, conversationStep])
 }
 
-/// A time-limited hold on stock. Reservation lifecycle logic is not implemented
-/// in this milestone; the table and expiry fields are ready for it.
+/// A time-limited hold on stock (default 30 minutes).
 model Reservation {
-  id              String            @id @default(cuid())
+  id                              String               @id @default(cuid())
   /// Public reference, for example "RSV-0451".
-  reference       String            @unique @db.VarChar(32)
-  requestId       String
-  request         SpareRequest      @relation(fields: [requestId], references: [id], onDelete: Restrict)
-  holderId        String
-  holder          Holder            @relation(fields: [holderId], references: [id], onDelete: Restrict)
-  inventoryItemId String
-  inventoryItem   InventoryItem     @relation(fields: [inventoryItemId], references: [id], onDelete: Restrict)
-  quantity        Int
-  status          ReservationStatus @default(ACTIVE)
-  holdMinutes     Int               @default(240)
-  expiresAt       DateTime
-  confirmedAt     DateTime?
-  completedAt     DateTime?
-  releasedAt      DateTime?
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
+  reference                       String               @unique @db.VarChar(32)
+  requestId                       String
+  request                         SpareRequest         @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  engineerId                      String
+  engineer                        User                 @relation("EngineerReservations", fields: [engineerId], references: [id], onDelete: Restrict)
+  holderId                        String
+  holder                          Holder               @relation(fields: [holderId], references: [id], onDelete: Restrict)
+  inventoryItemId                 String
+  inventoryItem                   InventoryItem        @relation(fields: [inventoryItemId], references: [id], onDelete: Restrict)
+  verificationRequestId           String?
+  verificationRequest             VerificationRequest? @relation(fields: [verificationRequestId], references: [id], onDelete: SetNull)
+  quantity                        Int
+  status                          ReservationStatus    @default(ACTIVE)
+  holdMinutes                     Int                  @default(30)
+  idempotencyKey                  String?              @db.VarChar(128)
+  matchTier                       String?              @db.VarChar(8)
+  t3Acknowledged                  Boolean              @default(false)
+  physicallyVerifiedAtReservation Boolean              @default(false)
+  stockVerificationBasis          String               @default("HOLDER_REPORTED") @db.VarChar(32)
+  notes                           String?              @db.Text
+  expiresAt                       DateTime
+  confirmedAt                     DateTime?
+  completedAt                     DateTime?
+  cancelledAt                     DateTime?
+  expiredAt                       DateTime?
+  releasedAt                      DateTime?
+  stockReleasedAt                 DateTime?
+  cancelledById                   String?
+  cancelledBy                     User?                @relation("CancelledReservations", fields: [cancelledById], references: [id], onDelete: SetNull)
+  completedById                   String?
+  completedBy                     User?                @relation("CompletedReservations", fields: [completedById], references: [id], onDelete: SetNull)
+  createdAt                       DateTime             @default(now())
+  updatedAt                       DateTime             @updatedAt
 
+  @@unique([engineerId, idempotencyKey])
   @@index([status, expiresAt])
   @@index([requestId])
+  @@index([engineerId, status, createdAt])
+  @@index([holderId, status, createdAt])
   @@index([inventoryItemId, status])
+  @@index([inventoryItemId, status, expiresAt])
 }
 
 /// One uploaded spreadsheet and its extraction workflow state.
