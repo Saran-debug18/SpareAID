@@ -44,7 +44,7 @@ export function ReserveStockPanel({
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState<number | null>(null);
   const idempotencyRef = useRef<string>(newIdempotencyKey());
   const expiredSyncRef = useRef<Set<string>>(new Set());
 
@@ -60,6 +60,10 @@ export function ReserveStockPanel({
 
   const activeReservations = reservations.filter((r) => r.status === "ACTIVE");
   const hasActive = activeReservations.length > 0;
+
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [reservations]);
 
   useEffect(() => {
     if (!hasActive) return;
@@ -123,6 +127,7 @@ export function ReserveStockPanel({
 
       const saved = body.data as ReservationRecord;
       idempotencyRef.current = newIdempotencyKey();
+      setNowMs(Date.now());
       setNotice(
         `Held ${saved.quantity} pcs under ${saved.reference} for ${saved.holdMinutes} min.`,
       );
@@ -213,7 +218,10 @@ export function ReserveStockPanel({
       {activeReservations.length > 0 ? (
         <ul className="mt-2.5 space-y-1.5 border-t border-charcoal/10 pt-2.5">
           {activeReservations.map((reservation) => {
-            const countdown = formatCountdown(reservation.expiresAt, nowMs);
+            const countdown =
+              nowMs === null
+                ? `${String(Math.floor(reservation.remainingSeconds / 60)).padStart(2, "0")}:${String(reservation.remainingSeconds % 60).padStart(2, "0")}`
+                : formatCountdown(reservation.expiresAt, nowMs);
             return (
               <li
                 key={reservation.id}

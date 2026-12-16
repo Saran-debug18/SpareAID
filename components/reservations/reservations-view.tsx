@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Check, Clock3, RefreshCw, Search, TriangleAlert, X } from "lucide-react";
 import { EmptyState } from "@/components/app/empty-state";
 import { Panel } from "@/components/app/panel";
@@ -40,6 +41,17 @@ const statusOrder: Record<ReservationStatus, number> = {
   RELEASED: 4,
 };
 
+function formatSeconds(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.ceil(totalSeconds));
+  if (clamped <= 0) return "00:00";
+  const hrs = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  const mm = String(mins).padStart(2, "0");
+  const ss = String(secs).padStart(2, "0");
+  return hrs > 0 ? `${String(hrs).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
 function verificationBadgeLabel(reservation: ReservationRecord): string {
   if (reservation.physicallyVerifiedAtReservation) {
     return "Physically verified";
@@ -56,6 +68,7 @@ export function ReservationsView({
   userRole: string;
   loadError: string | null;
 }) {
+  const router = useRouter();
   const [items, setItems] = useState<ReservationRecord[]>(initialReservations);
   const [filter, setFilter] = useState<FilterId>("all");
   const [query, setQuery] = useState("");
@@ -63,7 +76,7 @@ export function ReservationsView({
   const [workingId, setWorkingId] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(loadError);
   const [notice, setNotice] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState<number | null>(null);
   const expiredSyncRef = useRef<Set<string>>(new Set());
 
   const canCancel = userRole === "ENGINEER" || userRole === "ADMIN";
@@ -86,18 +99,24 @@ export function ReservationsView({
         return;
       }
       setItems(body.data as ReservationRecord[]);
+      setNowMs(Date.now());
       setFetchError(null);
+      router.refresh();
     } catch {
       setFetchError("The reservation API could not be reached.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [router]);
 
   const hasActive = useMemo(
     () => items.some((item) => item.status === "ACTIVE"),
     [items],
   );
+
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, []);
 
   useEffect(() => {
     if (!hasActive) return;
@@ -334,10 +353,14 @@ export function ReservationsView({
               <tbody className="divide-y divide-charcoal/10">
                 {rows.map((reservation) => {
                   const active = reservation.status === "ACTIVE";
-                  const msLeft = Math.max(
-                    0,
-                    new Date(reservation.expiresAt).getTime() - nowMs,
-                  );
+                  const msLeft =
+                    nowMs === null
+                      ? reservation.remainingSeconds * 1000
+                      : Math.max(0, new Date(reservation.expiresAt).getTime() - nowMs);
+                  const countdownLabel =
+                    nowMs === null
+                      ? formatSeconds(reservation.remainingSeconds)
+                      : formatCountdown(reservation.expiresAt, nowMs);
                   const expiringSoon = active && msLeft <= 10 * 60 * 1000;
                   const pct = Math.max(
                     0,
@@ -433,7 +456,7 @@ export function ReservationsView({
                                 expiringSoon ? "text-safety-ink" : "text-charcoal"
                               }`}
                             >
-                              In {formatCountdown(reservation.expiresAt, nowMs)}
+                              In {countdownLabel}
                             </p>
                             <p className="mt-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/40">
                               {shortTimestamp(reservation.expiresAt)}
@@ -543,7 +566,11 @@ export function ReservationsView({
                     <span className="flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/50">
                       <Clock3 aria-hidden="true" className="h-2.5 w-2.5" />
                       {active
-                        ? `Expires in ${formatCountdown(reservation.expiresAt, nowMs)}`
+                        ? `Expires in ${
+                            nowMs === null
+                              ? formatSeconds(reservation.remainingSeconds)
+                              : formatCountdown(reservation.expiresAt, nowMs)
+                          }`
                         : shortTimestamp(reservation.expiresAt)}
                     </span>
 
