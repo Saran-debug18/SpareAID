@@ -24,12 +24,17 @@
     "test:matching:heldout": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/heldout.test.ts",
     "test:matching:attributes": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/attributes.test.ts",
     "test:matching:audit": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/matching/audit.test.ts",
-    "eval:matching": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/matching-eval.ts"
+    "eval:matching": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/matching-eval.ts",
+    "test:import-unit": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/import/parse-spreadsheet.test.ts tests/import/groq-client.test.ts tests/import/validation.test.ts",
+    "test:api:import": "node --test tests/api.inventory-import.test.mjs",
+    "test:groq:live": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/import/groq-live.test.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
     "@supabase/ssr": "^0.5.2",
     "@supabase/supabase-js": "^2.120.1",
+    "csv-parse": "^7.0.3",
+    "exceljs": "^4.4.0",
     "lucide-react": "^0.469.0",
     "next": "15.1.6",
     "react": "19.0.0",

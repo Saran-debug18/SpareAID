@@ -1,7 +1,8 @@
 // SpareAid database schema.
 //
-// Scope: storage foundation only. No Telegram, AI extraction, matching rules or
-// reservation workflow lives in this schema or in the API routes yet.
+// Scope: storage foundation for accounts, inventory, requests and the
+// spreadsheet import review workflow. Telegram and reservations are not
+// implemented in this schema or in the API routes yet.
 //
 // Marketplace evidence for cross-references is intentionally absent. Do not add
 // fictional manufacturer equivalence records to this database.
@@ -68,6 +69,27 @@ enum ReservationStatus {
   RELEASED
 }
 
+enum ImportBatchStatus {
+  UPLOADED
+  PROCESSING
+  REVIEW
+  COMPLETED
+  FAILED
+}
+
+enum ImportRowValidationStatus {
+  PENDING
+  VALID
+  WARNINGS
+  INVALID
+}
+
+enum ImportRowReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
 // ---------------------------------------------------------------- models ---
 
 /// An application account linked one-to-one with a Supabase Auth user.
@@ -87,8 +109,10 @@ model User {
   holderId String? @unique
   holder   Holder? @relation(fields: [holderId], references: [id], onDelete: SetNull)
 
-  requests  SpareRequest[]
-  auditLogs AuditLog[]
+  requests       SpareRequest[]
+  auditLogs      AuditLog[]
+  importBatches  InventoryImportBatch[] @relation("ImportBatchesUploaded")
+  importReviews  InventoryImportRow[] @relation("ImportRowsReviewed")
 
   @@index([role])
 }
@@ -117,6 +141,7 @@ model Holder {
   inventory     InventoryItem[]
   verifications VerificationRequest[]
   reservations  Reservation[]
+  importBatches InventoryImportBatch[]
 
   @@index([active, country])
   @@index([city])
@@ -158,6 +183,7 @@ model InventoryItem {
 
   verifications VerificationRequest[]
   reservations  Reservation[]
+  importRow     InventoryImportRow?
 
   @@unique([holderId, normalizedDesignation, manufacturer, condition])
   @@index([normalizedDesignation])
@@ -258,6 +284,70 @@ model Reservation {
   @@index([status, expiresAt])
   @@index([requestId])
   @@index([inventoryItemId, status])
+}
+
+/// One uploaded spreadsheet and its extraction workflow state.
+model InventoryImportBatch {
+  id               String            @id @default(cuid())
+  holderId         String
+  holder           Holder            @relation(fields: [holderId], references: [id], onDelete: Cascade)
+  /// SpareAid account that uploaded the file. Always taken from the session.
+  uploadedById     String
+  uploadedBy       User              @relation("ImportBatchesUploaded", fields: [uploadedById], references: [id], onDelete: Restrict)
+  originalFilename String            @db.VarChar(255)
+  /// "xlsx" or "csv".
+  fileType         String            @db.VarChar(10)
+  fileSize         Int
+  fileSha256       String            @db.VarChar(64)
+  status           ImportBatchStatus @default(UPLOADED)
+  headersDetected  Boolean           @default(true)
+  totalRows        Int               @default(0)
+  processedRows    Int               @default(0)
+  groqModel        String?           @db.VarChar(120)
+  errorMessage     String?           @db.Text
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  completedAt      DateTime?
+
+  rows InventoryImportRow[]
+
+  @@index([holderId, createdAt])
+  @@index([uploadedById, createdAt])
+  @@index([holderId, fileSha256])
+  @@index([status])
+}
+
+/// One spreadsheet row. Raw cells stay untouched; extracted data is editable
+/// until a holder approves or rejects the row.
+model InventoryImportRow {
+  id                String                   @id @default(cuid())
+  batchId           String
+  batch             InventoryImportBatch     @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  /// Original spreadsheet row number, including the header row.
+  rowNumber         Int
+  /// Raw cell values as read from the file, with column headers when present.
+  rawData           Json
+  /// All non-empty raw cells joined as text, kept as the original description.
+  rawText           String                   @db.Text
+  /// Validated structured extraction: values, provenance, confidence and AI warnings.
+  extractedData     Json?
+  validationStatus  ImportRowValidationStatus @default(PENDING)
+  validationErrors  Json?
+  validationWarnings Json?
+  reviewStatus      ImportRowReviewStatus    @default(PENDING)
+  reviewerId        String?
+  reviewer          User?                    @relation("ImportRowsReviewed", fields: [reviewerId], references: [id], onDelete: SetNull)
+  reviewedAt        DateTime?
+  rejectionReason   String?                  @db.Text
+  /// Inventory record created by an approved row, when one exists.
+  inventoryItemId   String?                  @unique
+  inventoryItem     InventoryItem?           @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+
+  @@unique([batchId, rowNumber])
+  @@index([batchId, reviewStatus])
+  @@index([reviewerId])
 }
 
 /// Append-only event record. Writes happen in the same transaction as the

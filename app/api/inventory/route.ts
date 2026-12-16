@@ -3,6 +3,11 @@ import { forbidden, requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
+import {
+  createInventoryItem,
+  InventoryDuplicateError,
+  InventoryHolderInactiveError,
+} from "~/lib/inventory-service";
 import { handleRouteError } from "~/lib/route-error";
 import { inventoryCreateSchema, inventoryQuerySchema } from "~/lib/validation/inventory";
 
@@ -213,53 +218,22 @@ export async function POST(request: Request) {
     }
 
     const created = await db.$transaction(async (tx) => {
-      const item = await tx.inventoryItem.create({
-        data: {
-          holderId: holder.id,
-          designation: input.designation,
-          normalizedDesignation: input.designation,
-          manufacturer: input.manufacturer,
-          boreMm: input.boreMm ?? null,
-          outerDiameterMm: input.outerDiameterMm ?? null,
-          widthMm: input.widthMm ?? null,
-          manufacturerPartNumber: input.manufacturerPartNumber,
-          description: input.description,
-          condition: input.condition,
-          binLocation: input.binLocation,
-          recordedQuantity: input.recordedQuantity,
-          confirmedQuantity: input.confirmedQuantity,
-          reservedQuantity: input.reservedQuantity,
-          recordedAt: new Date(),
-          lastVerifiedAt: input.lastVerifiedAt,
-          lastVerifiedBy: input.lastVerifiedAt ? user.name : null,
-        },
-        select: inventorySelect,
+      return createInventoryItem(tx, {
+        holderId: holder.id,
+        actor: { id: user.id, name: user.name },
+        input,
+        source: { type: "manual" },
       });
-
-      await tx.auditLog.create({
-        data: {
-          action: "inventory.created",
-          entityType: "InventoryItem",
-          entityId: item.id,
-          actorId: user.id,
-          summary: `Inventory item ${item.designation} created for holder ${holder.code}.`,
-          metadata: {
-            holderId: holder.id,
-            designation: item.designation,
-            manufacturer: item.manufacturer,
-            condition: item.condition,
-            recordedQuantity: item.recordedQuantity,
-            confirmedQuantity: item.confirmedQuantity,
-            physicallyVerified: item.lastVerifiedAt !== null,
-          },
-        },
-      });
-
-      return item;
     });
 
     return apiSuccess(toInventoryResponse(created, 90), { status: 201 });
   } catch (error) {
+    if (error instanceof InventoryDuplicateError) {
+      return apiFailure(409, "CONFLICT", error.message);
+    }
+    if (error instanceof InventoryHolderInactiveError) {
+      return apiFailure(409, "CONFLICT", error.message);
+    }
     return handleRouteError(error);
   }
 }

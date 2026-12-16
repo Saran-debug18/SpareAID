@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   Search,
   Settings,
+  Upload,
   type LucideIcon,
 } from "lucide-react";
 
@@ -55,6 +56,14 @@ export const navItems: NavItem[] = [
     description: "Your records, quantities and checks",
     group: "Network",
     roles: ["HOLDER", "ADMIN"],
+  },
+  {
+    href: "/inventory/import",
+    label: "Import Stock",
+    icon: Upload,
+    description: "Upload Excel or CSV and review extracted rows",
+    group: "Network",
+    roles: ["HOLDER"],
   },
   {
     href: "/verification",
@@ -117,6 +126,7 @@ export const routeLabels: Record<string, string> = {
   new: "Find a Spare",
   matches: "Matches",
   inventory: "Inventory",
+  import: "Import Stock",
   verification: "Verification",
   reservations: "Reservations",
   activity: "Activity Log",

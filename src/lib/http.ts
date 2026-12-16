@@ -15,6 +15,8 @@ export type ApiErrorCode =
   | "FORBIDDEN"
   | "NOT_FOUND"
   | "CONFLICT"
+  | "PAYLOAD_TOO_LARGE"
+  | "UNSUPPORTED_MEDIA_TYPE"
   | "SERVICE_UNAVAILABLE"
   | "INTERNAL_ERROR";
 
@@ -51,9 +53,38 @@ type JsonBodyResult =
   | { ok: true; body: unknown }
   | { ok: false; response: NextResponse };
 
-export async function readJsonBody(request: Request): Promise<JsonBodyResult> {
+export async function readJsonBody(
+  request: Request,
+  options: { maxBytes?: number } = {},
+): Promise<JsonBodyResult> {
+  const maxBytes = options.maxBytes;
+  if (maxBytes !== undefined) {
+    const declared = Number(request.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return {
+        ok: false,
+        response: apiFailure(
+          413,
+          "PAYLOAD_TOO_LARGE",
+          "The request body is too large.",
+        ),
+      };
+    }
+  }
+
   try {
-    return { ok: true, body: await request.json() };
+    const text = await request.text();
+    if (maxBytes !== undefined && Buffer.byteLength(text, "utf8") > maxBytes) {
+      return {
+        ok: false,
+        response: apiFailure(
+          413,
+          "PAYLOAD_TOO_LARGE",
+          "The request body is too large.",
+        ),
+      };
+    }
+    return { ok: true, body: text.length > 0 ? JSON.parse(text) : null };
   } catch {
     return {
       ok: false,

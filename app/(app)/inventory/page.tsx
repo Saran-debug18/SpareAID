@@ -55,7 +55,14 @@ export default async function InventoryPage() {
             : "Read-only view for administrators. Every holder's stock from PostgreSQL. Holder accounts are the only role that can add or edit stock."
         }
         actions={
-          <Link href="/verification" className={btn.outline}>Verification queue</Link>
+          <>
+            {user.role === "HOLDER" ? (
+              <Link href="/inventory/import" className={btn.solid}>
+                Import CSV / Excel
+              </Link>
+            ) : null}
+            <Link href="/verification" className={btn.outline}>Verification queue</Link>
+          </>
         }
         meta={[
           { label: "Total records", value: inventory.ok ? String(total) : "—" },

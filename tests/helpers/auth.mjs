@@ -189,6 +189,16 @@ export async function cleanupIdentities(db, state) {
     await db.verificationRequest.deleteMany({ where: { requestId: { in: state.requestIds } } });
     await db.spareRequest.deleteMany({ where: { id: { in: state.requestIds } } });
   }
+  if (state.holderIds.length > 0 || state.userIds.length > 0) {
+    await db.inventoryImportBatch.deleteMany({
+      where: {
+        OR: [
+          ...(state.holderIds.length > 0 ? [{ holderId: { in: state.holderIds } }] : []),
+          ...(state.userIds.length > 0 ? [{ uploadedById: { in: state.userIds } }] : []),
+        ],
+      },
+    });
+  }
   if (state.inventoryIds.length > 0 || state.holderIds.length > 0) {
     await db.inventoryItem.deleteMany({
       where: {
