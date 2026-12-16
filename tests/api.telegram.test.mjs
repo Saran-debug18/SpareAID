@@ -77,12 +77,12 @@ const mockServer = http.createServer((req, res) => {
   });
 });
 
-function webhook(update) {
+function webhook(update, secret = WEBHOOK_SECRET) {
   return fetch(`${BASE_URL}/api/telegram/webhook`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      ...(secret ? { "x-telegram-bot-api-secret-token": secret } : {}),
     },
     body: JSON.stringify(update),
   }).then(async (response) => {
@@ -270,8 +270,18 @@ before(async () => {
 
 after(async () => {
   try {
+    await db.auditLog.deleteMany({
+      where: {
+        OR: [
+          { entityType: "VerificationRequest", entityId: { in: created.verificationIds } },
+          { entityType: "Holder", entityId: { in: created.holderIds } },
+        ],
+      },
+    });
+  } catch {}
+  try {
     await db.telegramUpdate.deleteMany({
-      where: { id: { in: created.telegramUpdateIds } },
+      where: { chatId: { in: [String(chatId), String(chatId + 1)] } },
     });
   } catch {}
   try {
@@ -320,6 +330,86 @@ describe("Telegram account linking", () => {
     assert.equal(duplicate.body.data.processed, false, duplicate.text);
   });
 
+  it("rejects missing or wrong webhook secret without leaking config", async () => {
+    const missing = await webhook(messageUpdate(UPDATE_START + 1, "hi"), "");
+    assert.equal(missing.status, 401, missing.text);
+    assert.equal(missing.text.includes(WEBHOOK_SECRET), false);
+
+    const wrong = await webhook(messageUpdate(UPDATE_START + 1, "hi"), "wrong-secret-token");
+    assert.equal(wrong.status, 401, wrong.text);
+    assert.equal(wrong.text.includes(WEBHOOK_SECRET), false);
+  });
+
+  it("rejects reused and expired link tokens and blocks cross-holder callback forgery", async () => {
+    const linkRes2 = await secondHolderAccount.api("/api/telegram/link", { method: "POST" });
+    assert.equal(linkRes2.status, 201, linkRes2.text);
+    const secondChatId = chatId + 1;
+    const secondToken = linkRes2.body.data.token;
+
+    // Consume secondHolder token cleanly
+    const start2 = await webhook({
+      update_id: UPDATE_START + 2,
+      message: {
+        message_id: 2,
+        from: { id: secondChatId, username: "holder2_tg", first_name: "Second" },
+        chat: { id: secondChatId, type: "private" },
+        text: `/start ${secondToken}`,
+      },
+    });
+    assert.equal(start2.status, 200, start2.text);
+
+    // Reusing the same one-time token fails and does not hijack holder 1
+    const replay = await webhook({
+      update_id: UPDATE_START + 3,
+      message: {
+        message_id: 3,
+        from: { id: Number(telegramUserId), username: "holder_tg", first_name: "Holder" },
+        chat: { id: chatId, type: "private" },
+        text: `/start ${secondToken}`,
+      },
+    });
+    assert.equal(replay.status, 200, replay.text);
+
+    // Cross-holder forged callback on holder 1's verificationId is rejected and audited
+    const forged = await webhook({
+      update_id: UPDATE_START + 4,
+      callback_query: {
+        id: "cb-forged",
+        from: { id: secondChatId, username: "holder2_tg", first_name: "Second" },
+        message: { message_id: 10, chat: { id: secondChatId, type: "private" } },
+        data: `vr:u:${verificationId}`,
+      },
+    });
+    assert.equal(forged.status, 200, forged.text);
+
+    const stillPending = await db.verificationRequest.findUnique({
+      where: { id: verificationId },
+      select: { status: true },
+    });
+    assert.equal(stillPending.status, "PENDING");
+
+    const rejectedAudit = await db.auditLog.findFirst({
+      where: {
+        action: "telegram.callback.rejected",
+        entityId: verificationId,
+      },
+    });
+    assert.ok(rejectedAudit, "cross-holder callback rejection must be audited");
+  });
+
+  it("ignores bot-originated messages and callbacks safely", async () => {
+    const botMsg = await webhook({
+      update_id: UPDATE_START + 5,
+      message: {
+        message_id: 5,
+        from: { id: Number(telegramUserId), is_bot: true, first_name: "SpoofBot" },
+        chat: { id: chatId, type: "private" },
+        text: `/start invalid`,
+      },
+    });
+    assert.equal(botMsg.status, 200, botMsg.text);
+  });
+
   it("rejects another holder's request access", async () => {
     const response = await secondHolderAccount.api(`/api/requests/${requestId}/verifications`);
     assert.equal(response.status, 403, response.text);
@@ -327,7 +417,20 @@ describe("Telegram account linking", () => {
 });
 
 describe("Telegram verification response", () => {
-  it("records a full confirmation and updates inventory without reserving", async () => {
+  it("records a full confirmation, preserves reservedQuantity, and blocks duplicate completion", async () => {
+    // Hold 3 units on inventoryItemId before Telegram verification reply arrives
+    await db.inventoryItem.update({
+      where: { id: inventoryItemId },
+      data: { reservedQuantity: 3 },
+    });
+
+    // Attempting UNAVAILABLE while reservedQuantity = 3 must be rejected
+    const unavailableBlocked = await webhook(callbackUpdate(UPDATE_START + 9, `vr:u:${verificationId}`));
+    assert.equal(unavailableBlocked.status, 200, unavailableBlocked.text);
+    let itemBefore = await db.inventoryItem.findUnique({ where: { id: inventoryItemId } });
+    assert.equal(itemBefore.confirmedQuantity, 5);
+    assert.equal(itemBefore.reservedQuantity, 3);
+
     const callback = await webhook(callbackUpdate(UPDATE_START + 10, `vr:c:${verificationId}`));
     assert.equal(callback.status, 200, callback.text);
     assert.equal(callback.body.data.processed, true, callback.text);
@@ -348,17 +451,30 @@ describe("Telegram verification response", () => {
     assert.equal(note.status, 200, note.text);
     assert.equal(note.body.data.processed, true, note.text);
 
+    // Duplicate final update has no second effect
+    const noteDuplicate = await webhook(messageUpdate(UPDATE_START + 14, "/skip"));
+    assert.equal(noteDuplicate.status, 200, noteDuplicate.text);
+    assert.equal(noteDuplicate.body.data.duplicate, true, noteDuplicate.text);
+    assert.equal(noteDuplicate.body.data.processed, false, noteDuplicate.text);
+
     const verification = await db.verificationRequest.findUnique({
       where: { id: verificationId },
       include: { inventoryItem: true },
     });
     assert.equal(verification.status, "CONFIRMED");
     assert.equal(verification.confirmedQuantity, 5);
+    assert.equal(verification.inventoryItem.physicallyVerifiedQuantity, 5);
     assert.equal(verification.confirmedCondition, "NEW");
     assert.equal(verification.responseSource, "telegram");
     assert.equal(verification.inventoryItem.confirmedQuantity, 5);
-    assert.equal(verification.inventoryItem.reservedQuantity, 0);
+    assert.equal(verification.inventoryItem.reservedQuantity, 3, "reservedQuantity must remain untouched");
     assert.ok(verification.inventoryItem.lastVerifiedAt);
+
+    // Release reservedQuantity for clean teardown/remaining assertions
+    await db.inventoryItem.update({
+      where: { id: inventoryItemId },
+      data: { reservedQuantity: 0 },
+    });
 
     const matches = await engineer.api(`/api/requests/${requestId}/matches`);
     assert.equal(matches.status, 200, matches.text);

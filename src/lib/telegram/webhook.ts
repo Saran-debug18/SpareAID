@@ -131,6 +131,14 @@ export function parseTelegramUpdate(
   if (update.callback_query) {
     const query = update.callback_query;
     const chat = query.message?.chat;
+    if (query.from.is_bot) {
+      return {
+        updateId: update.update_id,
+        kind: "other",
+        chatId: chat ? String(chat.id) : null,
+        personId: String(query.from.id),
+      };
+    }
     if (!chat || !query.data) {
       return {
         updateId: update.update_id,
@@ -163,7 +171,7 @@ export function parseTelegramUpdate(
 
   if (update.message) {
     const message = update.message;
-    if (!message.from || !message.chat) {
+    if (!message.from || !message.chat || message.from.is_bot) {
       return {
         updateId: update.update_id,
         kind: "other",

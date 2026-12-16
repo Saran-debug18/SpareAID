@@ -3,6 +3,7 @@ import type { ApiErrorCode } from "../http.ts";
 import { createMatchService } from "../matching-service/service.ts";
 import { createPrismaMatchRepository } from "../matching-service/prisma-repository.ts";
 import { createReference } from "../reference.ts";
+import { expireOverdueReservationsForItemTx } from "../reservations/service.ts";
 import {
   getTelegramConfig,
   TelegramConfigError,
@@ -400,6 +401,10 @@ export async function finalizeVerificationResponse(
 
   try {
     return await db.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT "id" FROM "VerificationRequest" WHERE "id" = ${input.verificationRequestId} FOR UPDATE
+      `;
+
       const row = await tx.verificationRequest.findUnique({
         where: { id: input.verificationRequestId },
         include: {
@@ -461,7 +466,19 @@ export async function finalizeVerificationResponse(
         );
       }
 
-      const item = row.inventoryItem;
+      let item = row.inventoryItem;
+      if (item) {
+        // Serialize against concurrent reservations and expire overdue holds first
+        // so Telegram confirmation never violates reservedQuantity <= confirmedQuantity.
+        await tx.$queryRaw`
+          SELECT "id" FROM "InventoryItem" WHERE "id" = ${item.id} FOR UPDATE
+        `;
+        if (item.reservedQuantity > 0) {
+          await expireOverdueReservationsForItemTx(tx, item.id, now);
+        }
+        item = await tx.inventoryItem.findUnique({ where: { id: item.id } });
+      }
+
       const quantity =
         input.outcome === "UNAVAILABLE"
           ? 0
@@ -483,6 +500,18 @@ export async function finalizeVerificationResponse(
         throw new VerificationAnswerError(
           "NOT_PENDING",
           "This stock has active reservations. Contact the coordinator for assistance.",
+        );
+      }
+
+      if (
+        (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") &&
+        item &&
+        quantity !== null &&
+        quantity < item.reservedQuantity
+      ) {
+        throw new VerificationAnswerError(
+          "NOT_PENDING",
+          `Reported quantity (${quantity} pcs) cannot be lower than active reservations (${item.reservedQuantity} pcs).`,
         );
       }
 
