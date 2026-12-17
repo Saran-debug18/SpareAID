@@ -99,7 +99,7 @@ export interface MatchRepository {
    * Inventory of active holders. The service decides availability, because
    * `confirmedQuantity - reservedQuantity` is not a column.
    */
-  listInventoryForMatching(limit: number): Promise<InventoryRow[]>;
+  listInventoryForMatching(limit: number, request?: RequestRow): Promise<InventoryRow[]>;
   /** Count of inventory rows whose holder is inactive. */
   countInactiveHolderInventory(): Promise<number>;
   /** Append an audit row for an engineer's acknowledgement. */

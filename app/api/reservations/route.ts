@@ -1,6 +1,7 @@
 import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { enforceRateLimit, rateLimitMaxFromEnv } from "~/lib/rate-limit";
 import {
   createReservation,
   DEFAULT_RESERVATION_HOLD_MINUTES,
@@ -116,6 +117,15 @@ export async function POST(request: Request) {
     }
 
     const db = getDb();
+    const rateCheck = await enforceRateLimit(db, {
+      scope: "reservation:create:user",
+      identifier: auth.user.id,
+      limit: rateLimitMaxFromEnv("RATE_LIMIT_RESERVATION_MAX", 60),
+      windowMs: 5 * 60_000,
+      message: "Too many reservation requests in a short window. Wait before retrying.",
+    });
+    if (!rateCheck.ok) return rateCheck.response;
+
     const result = await createReservation(db, {
       actor: auth.user,
       input: parsed.data,

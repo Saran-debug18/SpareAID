@@ -1,7 +1,8 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
-import { getDb } from "../db.ts";
+import { DEFAULT_TX_OPTIONS, getDb } from "../db.ts";
 import {
   extractRowsWithGroq,
+  extractRowsWithGroqWithRetry,
   GroqRateLimitError,
   GroqTimeoutError,
   GroqMalformedResponseError,
@@ -12,6 +13,7 @@ import {
 import { getGroqConfig, type GroqConfig } from "../groq/config.ts";
 import { parseStoredExtractedData, storedFromGroqRow } from "../groq/schema.ts";
 import { getImportLimits } from "./config.ts";
+import { STALE_IMPORT_PROCESSING_MS } from "./dto.ts";
 import { parseStringArray, rawRowWarnings } from "./json.ts";
 import { validateExtractedRow } from "./validation.ts";
 
@@ -42,6 +44,7 @@ async function markBatchFailed(
   rowIds: string[],
   groqModel?: string,
 ) {
+  const now = new Date();
   await db.$transaction(async (tx) => {
     if (rowIds.length > 0) {
       await tx.inventoryImportRow.updateMany({
@@ -52,16 +55,72 @@ async function markBatchFailed(
         },
       });
     }
-    await tx.inventoryImportBatch.update({
+    const batch = await tx.inventoryImportBatch.update({
       where: { id: batchId },
       data: {
         status: "FAILED",
         errorMessage: message,
-        completedAt: new Date(),
+        heartbeatAt: null,
+        completedAt: now,
         ...(groqModel ? { groqModel } : {}),
       },
+      select: { id: true, holderId: true, originalFilename: true, processedRows: true, totalRows: true },
     });
-  }, { maxWait: 15_000, timeout: 15_000 });
+    await tx.auditLog.create({
+      data: {
+        action: "inventory.import.failed",
+        entityType: "InventoryImportBatch",
+        entityId: batch.id,
+        actorId: null,
+        summary: `Inventory import ${batch.originalFilename} failed during extraction (${batch.processedRows}/${batch.totalRows} rows processed).`,
+        metadata: {
+          holderId: batch.holderId,
+          errorMessage: message,
+          processedRows: batch.processedRows,
+          totalRows: batch.totalRows,
+        },
+      },
+    });
+  }, DEFAULT_TX_OPTIONS);
+}
+
+/**
+ * Mark a PROCESSING batch as FAILED if its heartbeat has expired without progress,
+ * enabling either retrying in-place (preserving already-extracted rows) or re-uploading.
+ */
+export async function recoverStaleImportBatch(
+  db: PrismaClient,
+  batchId: string,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const cutoff = new Date(now.getTime() - STALE_IMPORT_PROCESSING_MS);
+  const candidate = await db.inventoryImportBatch.findUnique({
+    where: { id: batchId },
+    select: {
+      id: true,
+      status: true,
+      heartbeatAt: true,
+      updatedAt: true,
+      rows: {
+        select: { id: true, extractedData: true },
+      },
+    },
+  });
+  if (!candidate || candidate.status !== "PROCESSING") return false;
+  const lastBeat = candidate.heartbeatAt ?? candidate.updatedAt;
+  if (lastBeat.getTime() > cutoff.getTime()) return false;
+
+  const remainingIds = candidate.rows
+    .filter((r) => parseStoredExtractedData(r.extractedData) === null)
+    .map((r) => r.id);
+
+  await markBatchFailed(
+    db,
+    batchId,
+    "AI extraction stopped before completion (stale processing heartbeat). Click Retry extraction to resume remaining rows.",
+    remainingIds,
+  );
+  return true;
 }
 
 export async function processImportBatch(
@@ -69,7 +128,7 @@ export async function processImportBatch(
   options: ProcessImportOptions = {},
 ): Promise<void> {
   const db = options.db ?? getDb();
-  const extract = options.extract ?? extractRowsWithGroq;
+  const extract = options.extract ?? extractRowsWithGroqWithRetry;
   const limits = getImportLimits();
 
   const batch = await db.inventoryImportBatch.findUnique({
@@ -97,119 +156,144 @@ export async function processImportBatch(
     return;
   }
 
-  if (
-    batch.status !== "PROCESSING" ||
-    batch.groqModel !== config.model ||
-    batch.processedRows !== 0 ||
-    batch.errorMessage !== null
-  ) {
-    await db.inventoryImportBatch.update({
-      where: { id: batchId },
-      data: {
-        status: "PROCESSING",
-        errorMessage: null,
-        groqModel: config.model,
-        processedRows: 0,
-      },
-    });
-  }
-
+  const startNow = new Date();
   const rows = batch.rows;
-  const chunkSize = limits.chunkSize;
+
+  // Separate already-extracted rows (for resumable retries) from pending rows.
   const extractedRows: {
     id: string;
     rowNumber: number;
     stored: ReturnType<typeof storedFromGroqRow>;
     errors: string[];
   }[] = [];
+  const pendingRows: typeof rows = [];
 
-  for (let offset = 0; offset < rows.length; offset += chunkSize) {
-    const chunk = rows.slice(offset, offset + chunkSize);
-    const isLastChunk = offset + chunk.length >= rows.length;
-    const inputs: GroqInputRow[] = chunk.map((row) => ({
-      rowId: row.id,
-      rowNumber: row.rowNumber,
-      rawText: row.rawText,
-      rawData: row.rawData,
-    }));
-
-    let extracted;
-    try {
-      extracted = await extract(inputs, {
-        config,
-        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+  for (const row of rows) {
+    const existing = parseStoredExtractedData(row.extractedData);
+    if (existing) {
+      extractedRows.push({
+        id: row.id,
+        rowNumber: row.rowNumber,
+        stored: existing,
+        errors: parseStringArray(row.validationErrors),
       });
-    } catch (error) {
-      if (
-        !(error instanceof GroqRateLimitError) &&
-        !(error instanceof GroqTimeoutError) &&
-        !(error instanceof GroqMalformedResponseError) &&
-        !(error instanceof GroqApiError)
-      ) {
-        console.error(
-          "[import] unexpected extraction error:",
-          error instanceof Error ? error.name : "UnknownError",
-        );
-      }
-      const message = safeGroqErrorMessage(error);
-      await markBatchFailed(
-        db,
-        batchId,
-        message,
-        rows.slice(offset).map((row) => row.id),
-        config.model,
-      );
-      return;
+    } else {
+      pendingRows.push(row);
     }
+  }
 
-    const byId = new Map(extracted.map((row) => [row.rowId, row]));
+  await db.inventoryImportBatch.update({
+    where: { id: batchId },
+    data: {
+      status: "PROCESSING",
+      errorMessage: null,
+      groqModel: config.model,
+      processingStartedAt: batch.processingStartedAt ?? startNow,
+      heartbeatAt: startNow,
+      attempts: { increment: 1 },
+      processedRows: extractedRows.length,
+    },
+  });
+
+  const chunkSize = limits.chunkSize;
+  const totalChunks = pendingRows.length === 0 ? 1 : Math.ceil(pendingRows.length / chunkSize);
+
+  for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx += 1) {
+    const offset = chunkIdx * chunkSize;
+    const chunk = pendingRows.slice(offset, offset + chunkSize);
+    const isLastChunk = chunkIdx === totalChunks - 1;
     const updates: Prisma.PrismaPromise<unknown>[] = [];
 
-    for (const row of chunk) {
-      const ai = byId.get(row.id);
-      if (!ai) {
+    if (chunk.length > 0) {
+      const inputs: GroqInputRow[] = chunk.map((row) => ({
+        rowId: row.id,
+        rowNumber: row.rowNumber,
+        rawText: row.rawText,
+        rawData: row.rawData,
+      }));
+
+      let extracted;
+      try {
+        extracted = await extract(inputs, {
+          config,
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        });
+      } catch (error) {
+        if (
+          !(error instanceof GroqRateLimitError) &&
+          !(error instanceof GroqTimeoutError) &&
+          !(error instanceof GroqMalformedResponseError) &&
+          !(error instanceof GroqApiError)
+        ) {
+          console.error(
+            "[import] unexpected extraction error:",
+            error instanceof Error ? error.name : "UnknownError",
+          );
+        }
+        const message = safeGroqErrorMessage(error);
         await markBatchFailed(
           db,
           batchId,
-          "AI extraction did not return every row in the chunk. No rows in this chunk were accepted.",
-          rows.slice(offset).map((entry) => entry.id),
+          message,
+          pendingRows.slice(offset).map((row) => row.id),
           config.model,
         );
         return;
       }
-      const stored = storedFromGroqRow(ai, config.model);
-      const result = validateExtractedRow(stored, rawRowWarnings(row.rawData));
-      extractedRows.push({
-        id: row.id,
-        rowNumber: row.rowNumber,
-        stored,
-        errors: [...result.errors],
-      });
-      updates.push(
-        db.inventoryImportRow.update({
-          where: { id: row.id },
-          data: {
-            extractedData: stored as unknown as Prisma.InputJsonValue,
-            validationStatus: result.validationStatus,
-            validationErrors: jsonArray(result.errors),
-            validationWarnings: jsonArray(result.warnings),
-          },
-        }),
-      );
+
+      const byId = new Map(extracted.map((row) => [row.rowId, row]));
+
+      for (const row of chunk) {
+        const ai = byId.get(row.id);
+        if (!ai) {
+          await markBatchFailed(
+            db,
+            batchId,
+            "AI extraction did not return every row in the chunk. No rows in this chunk were accepted.",
+            pendingRows.slice(offset).map((entry) => entry.id),
+            config.model,
+          );
+          return;
+        }
+        const stored = storedFromGroqRow(ai, config.model);
+        const result = validateExtractedRow(stored, rawRowWarnings(row.rawData));
+        extractedRows.push({
+          id: row.id,
+          rowNumber: row.rowNumber,
+          stored,
+          errors: [...result.errors],
+        });
+        updates.push(
+          db.inventoryImportRow.update({
+            where: { id: row.id },
+            data: {
+              extractedData: stored as unknown as Prisma.InputJsonValue,
+              validationStatus: result.validationStatus,
+              validationErrors: jsonArray(result.errors),
+              validationWarnings: jsonArray(result.warnings),
+            },
+          }),
+        );
+      }
     }
 
     if (!isLastChunk) {
+      const processedCount = Math.min(rows.length, extractedRows.length);
       updates.push(
         db.inventoryImportBatch.update({
           where: { id: batchId },
-          data: { processedRows: Math.min(rows.length, offset + chunk.length) },
+          data: {
+            processedRows: processedCount,
+            heartbeatAt: new Date(),
+          },
         }),
       );
       await db.$transaction(updates);
     } else {
-      // Cross-row duplicate check in memory before committing the final transaction.
+      // Cross-row duplicate check across ALL extracted rows (resumed + newly processed).
+      const ordered = [...extractedRows].sort((a, b) => a.rowNumber - b.rowNumber);
       const seen = new Map<string, number>();
-      for (const row of extractedRows) {
+      for (const row of ordered) {
         const extractedRow = row.stored;
         if (
           !extractedRow.designation ||
@@ -243,6 +327,7 @@ export async function processImportBatch(
         }
       }
 
+      const completedAt = new Date();
       updates.push(
         db.inventoryImportBatch.update({
           where: { id: batchId },
@@ -250,7 +335,22 @@ export async function processImportBatch(
             status: "REVIEW",
             processedRows: rows.length,
             errorMessage: null,
-            completedAt: new Date(),
+            heartbeatAt: null,
+            completedAt,
+          },
+        }),
+        db.auditLog.create({
+          data: {
+            action: "inventory.import.completed",
+            entityType: "InventoryImportBatch",
+            entityId: batchId,
+            actorId: null,
+            summary: `Inventory import ${batch.originalFilename} finished AI extraction (${rows.length} rows ready for review).`,
+            metadata: {
+              holderId: batch.holderId,
+              totalRows: rows.length,
+              groqModel: config.model,
+            },
           },
         }),
       );

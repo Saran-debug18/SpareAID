@@ -97,6 +97,14 @@ enum TelegramConversationAction {
   PARTIAL
 }
 
+enum TelegramOutboxStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+  CANCELLED
+}
+
 enum VerificationChannel {
   IN_APP
   TELEGRAM
@@ -208,6 +216,7 @@ model Holder {
   telegramLink           TelegramAccountLink?
   telegramLinkTokens     TelegramLinkToken[]
   verificationResponses  VerificationResponse[]
+  telegramOutboxJobs     TelegramOutbox[]
 
   @@index([active, country])
   @@index([city])
@@ -341,8 +350,15 @@ model VerificationRequest {
   draftCondition       VerificationCondition?
   conversationUpdatedAt DateTime?
 
+  // Shared timeline cursor & unread tracking.
+  engineerReadAt        DateTime?
+  holderReadAt          DateTime?
+  lastMessageAt         DateTime?
+  lastMessageSenderRole VerificationMessageSenderRole?
+
   response             VerificationResponse?
   messages             VerificationMessage[]
+  outboxJobs           TelegramOutbox[]
   reservations         Reservation[]
 
   @@unique([requestId, holderId])
@@ -418,11 +434,14 @@ model InventoryImportBatch {
   headersDetected  Boolean           @default(true)
   totalRows        Int               @default(0)
   processedRows    Int               @default(0)
-  groqModel        String?           @db.VarChar(120)
-  errorMessage     String?           @db.Text
-  createdAt        DateTime          @default(now())
-  updatedAt        DateTime          @updatedAt
-  completedAt      DateTime?
+  groqModel           String?           @db.VarChar(120)
+  errorMessage        String?           @db.Text
+  processingStartedAt DateTime?
+  heartbeatAt         DateTime?
+  attempts            Int               @default(0)
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+  completedAt         DateTime?
 
   rows InventoryImportRow[]
 
@@ -430,6 +449,7 @@ model InventoryImportBatch {
   @@index([uploadedById, createdAt])
   @@index([holderId, fileSha256])
   @@index([status])
+  @@index([status, heartbeatAt])
 }
 
 /// One spreadsheet row. Raw cells stay untouched; extracted data is editable
@@ -566,10 +586,46 @@ model VerificationMessage {
   externalMessageId     String?                       @db.VarChar(64)
   externalUpdateId      BigInt?
   externalChatId        String?                       @db.VarChar(32)
+  externalReplyToId     String?                       @db.VarChar(64)
   createdAt             DateTime                      @default(now())
+
+  outboxJob TelegramOutbox?
 
   @@index([verificationRequestId, createdAt])
   @@index([externalUpdateId])
+  @@index([externalMessageId])
+  @@index([externalChatId, externalMessageId])
+}
+
+/// Durable transactional outbox for outbound Telegram notifications and replies.
+/// Jobs are enqueued inside the same DB transaction as messages/state changes
+/// so Telegram outages never roll back SpareAid data and can be retried safely.
+model TelegramOutbox {
+  id                    String               @id @default(cuid())
+  verificationRequestId String
+  verificationRequest   VerificationRequest  @relation(fields: [verificationRequestId], references: [id], onDelete: Cascade)
+  verificationMessageId String?              @unique
+  verificationMessage   VerificationMessage? @relation(fields: [verificationMessageId], references: [id], onDelete: SetNull)
+  holderId              String
+  holder                Holder               @relation(fields: [holderId], references: [id], onDelete: Cascade)
+  chatId                String               @db.VarChar(32)
+  kind                  String               @db.VarChar(40)
+  idempotencyKey        String               @unique @db.VarChar(128)
+  payload               Json
+  status                TelegramOutboxStatus @default(PENDING)
+  attempts              Int                  @default(0)
+  maxAttempts           Int                  @default(5)
+  nextAttemptAt         DateTime             @default(now())
+  lockedAt              DateTime?
+  sentAt                DateTime?
+  externalMessageId     String?              @db.VarChar(64)
+  lastError             String?              @db.Text
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@index([verificationRequestId, createdAt])
+  @@index([holderId, status])
 }
 
 /// Append-only event record. Writes happen in the same transaction as the
@@ -590,4 +646,14 @@ model AuditLog {
   @@index([actorId, createdAt])
   @@index([action, createdAt])
   @@index([createdAt])
+}
+
+/// Fixed-window/sliding rate-limit counter for server-side API protection.
+model RateLimitBucket {
+  key         String   @id @db.VarChar(180)
+  count       Int      @default(0)
+  windowStart DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([windowStart])
 }

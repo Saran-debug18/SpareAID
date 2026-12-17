@@ -281,6 +281,62 @@ export async function extractRowsWithGroq(
   return parseContent(content, inputs);
 }
 
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableGroqError(error: unknown): boolean {
+  if (error instanceof GroqRateLimitError) return true;
+  if (error instanceof GroqTimeoutError) return true;
+  if (error instanceof GroqApiError) {
+    const status = error.status ?? 0;
+    return status === 0 || status === 408 || status >= 500;
+  }
+  return false;
+}
+
+/**
+ * Bounded retry wrapper around `extractRowsWithGroq` for HTTP 429 and transient
+ * 5xx/network failures. Respects AbortSignal and caps backoff inside a single
+ * serverless request budget.
+ */
+export async function extractRowsWithGroqWithRetry(
+  inputs: GroqInputRow[],
+  options: ExtractOptions & { maxAttempts?: number } = {},
+): Promise<GroqExtractedRow[]> {
+  const configured = Number(process.env.GROQ_MAX_ATTEMPTS ?? 3);
+  const defaultMax =
+    Number.isFinite(configured) && configured >= 1 ? Math.min(5, Math.floor(configured)) : 3;
+  const maxAttempts = Math.max(1, Math.min(5, options.maxAttempts ?? defaultMax));
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await extractRowsWithGroq(inputs, options);
+    } catch (error) {
+      lastError = error;
+      if (
+        attempt >= maxAttempts ||
+        !isRetryableGroqError(error) ||
+        options.signal?.aborted
+      ) {
+        throw error;
+      }
+
+      let delayMs = Math.min(2_000, 250 * 2 ** (attempt - 1));
+      if (error instanceof GroqRateLimitError && error.retryAfter) {
+        const parsedSec = Number(error.retryAfter);
+        if (Number.isFinite(parsedSec) && parsedSec > 0) {
+          delayMs = Math.min(2_000, Math.round(parsedSec * 1000));
+        }
+      }
+      await sleepMs(delayMs);
+    }
+  }
+  throw lastError;
+}
+
 export function safeGroqErrorMessage(error: unknown): string {
   if (error instanceof GroqConfigError) return error.message;
   if (error instanceof GroqRateLimitError) return error.message;

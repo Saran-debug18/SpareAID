@@ -18,6 +18,17 @@ export type ImportBatchCounts = {
   valid: number;
 };
 
+export const STALE_IMPORT_PROCESSING_MS = 120_000;
+
+export function isImportBatchStale(
+  batch: { status: string; heartbeatAt?: Date | null; updatedAt: Date },
+  now: Date = new Date(),
+): boolean {
+  if (batch.status !== "PROCESSING") return false;
+  const refTime = (batch.heartbeatAt ?? batch.updatedAt).getTime();
+  return refTime + STALE_IMPORT_PROCESSING_MS <= now.getTime();
+}
+
 export type ImportBatchSummaryDto = {
   id: string;
   holderId: string;
@@ -30,6 +41,10 @@ export type ImportBatchSummaryDto = {
   processedRows: number;
   groqModel: string | null;
   errorMessage: string | null;
+  processingStartedAt: string | null;
+  heartbeatAt: string | null;
+  attempts: number;
+  stale: boolean;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -72,6 +87,9 @@ type BatchLike = {
   processedRows: number;
   groqModel: string | null;
   errorMessage: string | null;
+  processingStartedAt?: Date | null;
+  heartbeatAt?: Date | null;
+  attempts?: number;
   createdAt: Date;
   updatedAt: Date;
   completedAt: Date | null;
@@ -155,6 +173,10 @@ export function serializeBatchSummary(
     processedRows: batch.processedRows,
     groqModel: batch.groqModel,
     errorMessage: batch.errorMessage,
+    processingStartedAt: iso(batch.processingStartedAt ?? null),
+    heartbeatAt: iso(batch.heartbeatAt ?? null),
+    attempts: batch.attempts ?? 0,
+    stale: isImportBatchStale(batch),
     createdAt: batch.createdAt.toISOString(),
     updatedAt: batch.updatedAt.toISOString(),
     completedAt: iso(batch.completedAt),

@@ -599,6 +599,164 @@ async function parseXlsxBuffer(buffer: Buffer): Promise<GridRow[]> {
 
 // --------------------------------------------------------------- public ---
 
+const MAX_XLSX_ZIP_ENTRIES = 250;
+const MAX_XLSX_COMPRESSION_RATIO = 100;
+
+/**
+ * Inspect ZIP central directory metadata before handing the buffer to ExcelJS
+ * so decompression bombs, extreme XML bloat, and macro payloads are rejected
+ * with bounded memory usage.
+ */
+export function inspectXlsxZipContainer(
+  buffer: Buffer,
+  options: { maxUncompressedBytes?: number; maxEntries?: number } = {},
+): void {
+  const maxEntries = options.maxEntries ?? MAX_XLSX_ZIP_ENTRIES;
+  const maxUncompressedBytes = options.maxUncompressedBytes ?? 25 * 1024 * 1024;
+
+  if (buffer.length < 22 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+    throw new ImportFileError(
+      "CORRUPT_FILE",
+      422,
+      "The XLSX file is damaged or not a real Excel workbook.",
+    );
+  }
+
+  // Locate End of Central Directory (PK\x05\x06) scanning backwards up to 64 KB comment window.
+  const searchStart = Math.max(0, buffer.length - 65557);
+  let eocdOffset = -1;
+  for (let offset = buffer.length - 22; offset >= searchStart; offset -= 1) {
+    if (
+      buffer[offset] === 0x50 &&
+      buffer[offset + 1] === 0x4b &&
+      buffer[offset + 2] === 0x05 &&
+      buffer[offset + 3] === 0x06
+    ) {
+      eocdOffset = offset;
+      break;
+    }
+  }
+
+  if (eocdOffset === -1) {
+    throw new ImportFileError(
+      "CORRUPT_FILE",
+      422,
+      "The XLSX archive header is malformed or truncated.",
+    );
+  }
+
+  const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
+  const centralDirSize = buffer.readUInt32LE(eocdOffset + 12);
+  const centralDirOffset = buffer.readUInt32LE(eocdOffset + 16);
+
+  if (
+    totalEntries === 0xffff ||
+    centralDirSize === 0xffffffff ||
+    centralDirOffset === 0xffffffff
+  ) {
+    throw new ImportFileError(
+      "TOO_LARGE",
+      413,
+      "The XLSX archive exceeds supported size limits.",
+    );
+  }
+
+  if (totalEntries === 0 || totalEntries > maxEntries) {
+    throw new ImportFileError(
+      totalEntries === 0 ? "CORRUPT_FILE" : "TOO_LARGE",
+      totalEntries === 0 ? 422 : 413,
+      totalEntries === 0
+        ? "The XLSX archive contains no entries."
+        : `The XLSX archive contains too many XML entries (${totalEntries}; limit is ${maxEntries}).`,
+    );
+  }
+
+  if (
+    centralDirOffset >= eocdOffset ||
+    centralDirOffset + centralDirSize > eocdOffset
+  ) {
+    throw new ImportFileError(
+      "CORRUPT_FILE",
+      422,
+      "The XLSX archive directory table is malformed.",
+    );
+  }
+
+  let cursor = centralDirOffset;
+  let parsedEntries = 0;
+  let totalUncompressed = 0;
+
+  while (cursor + 46 <= centralDirOffset + centralDirSize && parsedEntries < totalEntries) {
+    if (
+      buffer[cursor] !== 0x50 ||
+      buffer[cursor + 1] !== 0x4b ||
+      buffer[cursor + 2] !== 0x01 ||
+      buffer[cursor + 3] !== 0x02
+    ) {
+      throw new ImportFileError(
+        "CORRUPT_FILE",
+        422,
+        "The XLSX central directory entry signature is invalid.",
+      );
+    }
+
+    const compressedSize = buffer.readUInt32LE(cursor + 20);
+    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
+    const nameLen = buffer.readUInt16LE(cursor + 28);
+    const extraLen = buffer.readUInt16LE(cursor + 30);
+    const commentLen = buffer.readUInt16LE(cursor + 32);
+
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff) {
+      throw new ImportFileError(
+        "TOO_LARGE",
+        413,
+        "The XLSX archive contains an oversized compressed entry.",
+      );
+    }
+
+    const entryEnd = cursor + 46 + nameLen + extraLen + commentLen;
+    if (entryEnd > buffer.length) {
+      throw new ImportFileError(
+        "CORRUPT_FILE",
+        422,
+        "The XLSX archive entry header extends past the file length.",
+      );
+    }
+
+    const entryName = buffer.toString("utf8", cursor + 46, cursor + 46 + nameLen).toLowerCase();
+    if (entryName.endsWith("vbaproject.bin") || entryName.includes("../")) {
+      throw new ImportFileError(
+        "CORRUPT_FILE",
+        422,
+        "Unsupported macro or unsafe archive path inside XLSX upload.",
+      );
+    }
+
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > maxUncompressedBytes) {
+      throw new ImportFileError(
+        "TOO_LARGE",
+        413,
+        "The uncompressed XLSX content exceeds safe memory limits.",
+      );
+    }
+
+    if (uncompressedSize > 1024 * 1024) {
+      const ratio = uncompressedSize / Math.max(1, compressedSize);
+      if (ratio > MAX_XLSX_COMPRESSION_RATIO) {
+        throw new ImportFileError(
+          "TOO_LARGE",
+          413,
+          "The XLSX archive compression ratio exceeds safe decompression limits.",
+        );
+      }
+    }
+
+    cursor = entryEnd;
+    parsedEntries += 1;
+  }
+}
+
 export async function parseSpreadsheet(params: {
   filename: string;
   mimeType: string;
@@ -617,18 +775,9 @@ export async function parseSpreadsheet(params: {
   if (fileType === "csv") {
     grid = parseCsvBuffer(params.buffer, params.filename);
   } else {
-    // XLSX is a zip container. Check the signature so renamed files fail fast.
-    if (
-      params.buffer.length < 4 ||
-      params.buffer[0] !== 0x50 ||
-      params.buffer[1] !== 0x4b
-    ) {
-      throw new ImportFileError(
-        "CORRUPT_FILE",
-        422,
-        "The XLSX file is damaged or not a real Excel workbook.",
-      );
-    }
+    inspectXlsxZipContainer(params.buffer, {
+      maxUncompressedBytes: Math.max(25 * 1024 * 1024, params.maxBytes * 10),
+    });
     grid = await parseXlsxBuffer(params.buffer);
   }
 

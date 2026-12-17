@@ -24,12 +24,12 @@ function resolveRuntimeDatabaseUrl(rawUrl: string): string {
     const parsed = new URL(rawUrl);
     const isPgBouncer = parsed.searchParams.get("pgbouncer") === "true";
     const currentLimit = parsed.searchParams.get("connection_limit");
-    if (isPgBouncer && (!currentLimit || currentLimit === "1")) {
-      const requested = Number(process.env.PRISMA_CONNECTION_LIMIT ?? 10);
+    if (isPgBouncer && !currentLimit) {
+      const requested = Number(process.env.PRISMA_CONNECTION_LIMIT ?? 2);
       const limit =
-        Number.isFinite(requested) && requested >= 2 && requested <= 25
+        Number.isFinite(requested) && requested >= 1 && requested <= 5
           ? Math.floor(requested)
-          : 10;
+          : 2;
       parsed.searchParams.set("connection_limit", String(limit));
       return parsed.toString();
     }

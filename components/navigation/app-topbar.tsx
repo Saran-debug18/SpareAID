@@ -72,6 +72,7 @@ export function AppTopbar({
   onOpenMenu: () => void;
 }) {
   const crumbs = useCrumbs();
+  const pathname = usePathname();
   const router = useRouter();
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -79,6 +80,8 @@ export function AppTopbar({
   const [signingOut, setSigningOut] = useState(false);
   const [activityItems, setActivityItems] = useState<ActivityItemDto[]>([]);
   const [activityLoaded, setActivityLoaded] = useState(false);
+  const [unreadThreads, setUnreadThreads] = useState(0);
+  const [unreadMessages, setUnreadMessages] = useState(0);
   const [searchRequests, setSearchRequests] = useState<SearchRequestRow[]>([]);
   const [searchReservations, setSearchReservations] = useState<SearchReservationRow[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -157,6 +160,30 @@ export function AppTopbar({
       void loadRecentActivity();
     }
   }, [menu, loadRecentActivity]);
+
+  useEffect(() => {
+    if (user.role !== "ENGINEER" && user.role !== "HOLDER") return;
+    let active = true;
+    async function loadUnread() {
+      try {
+        const res = await fetch("/api/verifications/unread", {
+          cache: "no-store",
+          headers: { accept: "application/json" },
+        });
+        const body = await res.json().catch(() => null);
+        if (active && res.ok && body?.data) {
+          setUnreadThreads(Number(body.data.unreadThreads ?? 0));
+          setUnreadMessages(Number(body.data.unreadMessages ?? 0));
+        }
+      } catch {
+        /* ignore transient poll error */
+      }
+    }
+    void loadUnread();
+    return () => {
+      active = false;
+    };
+  }, [pathname, user.role]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -293,12 +320,12 @@ export function AppTopbar({
               className="relative flex h-9 w-9 items-center justify-center border border-charcoal/20 text-charcoal/70 transition-colors hover:border-charcoal hover:text-charcoal"
             >
               <Bell aria-hidden="true" className="h-4 w-4" strokeWidth={1.75} />
-              {activityItems.length > 0 ? (
+              {unreadMessages > 0 || activityItems.length > 0 ? (
                 <span
                   aria-hidden="true"
                   className="absolute -right-[3px] -top-[3px] flex h-3.5 w-3.5 items-center justify-center bg-safety font-mono text-[8px] leading-none text-charcoal"
                 >
-                  {activityItems.length}
+                  {unreadMessages > 0 ? unreadMessages : activityItems.length}
                 </span>
               ) : null}
             </button>
@@ -313,6 +340,19 @@ export function AppTopbar({
                   onClick={() => setMenu(null)}
                 />
                 <div className="absolute right-0 z-20 mt-2 w-[min(88vw,320px)] border border-charcoal/20 bg-white">
+                  {unreadMessages > 0 ? (
+                    <Link
+                      href="/verification"
+                      onClick={() => setMenu(null)}
+                      className="flex items-center justify-between border-b border-charcoal/15 bg-safety/15 px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-charcoal hover:bg-safety/25"
+                    >
+                      <span>
+                        {unreadMessages} unread check message{unreadMessages === 1 ? "" : "s"} ({unreadThreads}{" "}
+                        thread{unreadThreads === 1 ? "" : "s"})
+                      </span>
+                      <ChevronRight aria-hidden="true" className="h-3 w-3 shrink-0" />
+                    </Link>
+                  ) : null}
                   <p className="border-b border-charcoal/15 px-4 py-2.5 font-mono text-[9px] uppercase tracking-label text-charcoal/50">
                     Recent activity · live audit
                   </p>

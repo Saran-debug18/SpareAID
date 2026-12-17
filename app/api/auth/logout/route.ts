@@ -1,4 +1,4 @@
-import { apiSuccess } from "~/lib/http";
+import { apiSuccess, verifySameOriginCookieWrite } from "~/lib/http";
 import { handleRouteError } from "~/lib/route-error";
 import { createSupabaseServerClient } from "~/lib/supabase/server";
 
@@ -10,8 +10,11 @@ import { createSupabaseServerClient } from "~/lib/supabase/server";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function POST() {
+export async function POST(request: Request) {
   try {
+    const csrfError = verifySameOriginCookieWrite(request);
+    if (csrfError) return csrfError;
+
     const supabase = await createSupabaseServerClient();
     await supabase.auth.signOut({ scope: "local" });
     return apiSuccess({ signedOut: true });

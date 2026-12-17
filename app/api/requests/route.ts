@@ -1,6 +1,7 @@
 import { requireSession } from "~/lib/auth";
 import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { enforceRateLimit, rateLimitMaxFromEnv } from "~/lib/rate-limit";
 import { ScopedAccessError } from "~/lib/inventory/queries";
 import { normalizeDesignation } from "~/lib/normalize";
 import { createReference } from "~/lib/reference";
@@ -99,6 +100,14 @@ export async function POST(request: Request) {
 
     const input = parsed.data;
     const db = getDb();
+    const rateCheck = await enforceRateLimit(db, {
+      scope: "request:create:user",
+      identifier: user.id,
+      limit: rateLimitMaxFromEnv("RATE_LIMIT_REQUEST_MAX", 40),
+      windowMs: 5 * 60_000,
+      message: "Too many spare requests submitted in a short window. Wait before creating more.",
+    });
+    if (!rateCheck.ok) return rateCheck.response;
 
     // Identity comes from the validated session only.
     const requester = { id: user.id, email: user.email, name: user.name };

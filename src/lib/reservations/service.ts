@@ -411,6 +411,14 @@ export async function expireOverdueReservationsForItemTx(
   let expiredCount = 0;
   let releasedQuantity = 0;
   const affectedRequestIds = new Set<string>();
+  const auditEntries: {
+    action: string;
+    entityType: string;
+    entityId: string;
+    actorId: null;
+    summary: string;
+    metadata: Record<string, unknown>;
+  }[] = [];
 
   for (const row of overdue) {
     const updated = await tx.reservation.updateMany({
@@ -432,25 +440,32 @@ export async function expireOverdueReservationsForItemTx(
     releasedQuantity += row.quantity;
     affectedRequestIds.add(row.requestId);
 
-    await tx.auditLog.create({
-      data: {
-        action: "reservation.expired",
-        entityType: "Reservation",
-        entityId: row.id,
-        actorId: null,
-        summary: `Reservation ${row.reference} expired after its hold window; ${row.quantity} pcs released.`,
-        metadata: {
-          reservationId: row.id,
-          reference: row.reference,
-          requestId: row.requestId,
-          engineerId: row.engineerId,
-          holderId: row.holderId,
-          inventoryItemId,
-          quantityReleased: row.quantity,
-          expiresAt: row.expiresAt.toISOString(),
-          expiredAt: now.toISOString(),
-        },
+    auditEntries.push({
+      action: "reservation.expired",
+      entityType: "Reservation",
+      entityId: row.id,
+      actorId: null,
+      summary: `Reservation ${row.reference} expired after its hold window; ${row.quantity} pcs released.`,
+      metadata: {
+        reservationId: row.id,
+        reference: row.reference,
+        requestId: row.requestId,
+        engineerId: row.engineerId,
+        holderId: row.holderId,
+        inventoryItemId,
+        quantityReleased: row.quantity,
+        expiresAt: row.expiresAt.toISOString(),
+        expiredAt: now.toISOString(),
       },
+    });
+  }
+
+  if (auditEntries.length > 0) {
+    await tx.auditLog.createMany({
+      data: auditEntries.map((entry) => ({
+        ...entry,
+        metadata: entry.metadata as Prisma.InputJsonValue,
+      })),
     });
   }
 
@@ -501,6 +516,7 @@ export async function expireOverdueReservations(
     },
     select: { inventoryItemId: true },
     distinct: ["inventoryItemId"],
+    take: filter.inventoryItemId ? undefined : 50,
   });
 
   if (candidates.length === 0) {
@@ -1082,7 +1098,7 @@ export async function cancelReservation(
         entityType: "Reservation",
         entityId: row.id,
         actorId: actor.id,
-        summary: `Reservation ${row.reference} cancelled by ${actor.email}; ${row.quantity} pcs released.`,
+        summary: `Reservation ${row.reference} cancelled by ${actor.name || actor.role.toLowerCase()}; ${row.quantity} pcs released.`,
         metadata: {
           reservationId: row.id,
           reference: row.reference,

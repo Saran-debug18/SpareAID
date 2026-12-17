@@ -57,6 +57,12 @@ export const telegramUpdateSchema = z
         from: telegramPersonSchema.optional(),
         chat: telegramChatSchema.optional(),
         text: z.string().max(4096).optional(),
+        reply_to_message: z
+          .object({
+            message_id: z.number().int().optional(),
+          })
+          .passthrough()
+          .optional(),
       })
       .passthrough()
       .optional(),
@@ -92,6 +98,8 @@ export type ParsedTelegramUpdate =
       chatType: string;
       person: TelegramPerson;
       text: string;
+      messageId?: string;
+      replyToMessageId?: string;
     }
   | {
       updateId: number;
@@ -189,6 +197,12 @@ export function parseTelegramUpdate(
         displayName: displayNameOf(message.from),
       },
       text: message.text ?? "",
+      ...(typeof message.message_id === "number"
+        ? { messageId: String(message.message_id) }
+        : {}),
+      ...(typeof message.reply_to_message?.message_id === "number"
+        ? { replyToMessageId: String(message.reply_to_message.message_id) }
+        : {}),
     };
   }
 
@@ -202,7 +216,7 @@ export function parseTelegramUpdate(
 
 // ------------------------------------------------------------- helpers ---
 
-export const DEFAULT_TELEGRAM_PROCESSING_LEASE_MS = 30_000;
+export const DEFAULT_TELEGRAM_PROCESSING_LEASE_MS = 60_000;
 
 type LinkRow = {
   id: string;
@@ -489,7 +503,7 @@ function finalReplyText(row: VerificationRequestWithRelations): string {
   if (status === "UNAVAILABLE") {
     return `Recorded for ${row.reference}: UNAVAILABLE. The confirmed quantity for this stock record was set to zero. Not a reservation.`;
   }
-  return `Recorded for ${row.reference}: assistance requested. No stock quantity was changed. A coordinator will follow up.`;
+  return `Recorded for ${row.reference}: assistance/clarification requested. No stock quantity was changed. Reply here with your question or details and the engineer will see it in SpareAid.`;
 }
 
 async function appendTelegramTimelineTx(
@@ -500,8 +514,11 @@ async function appendTelegramTimelineTx(
     senderRole: "HOLDER" | "SYSTEM";
     direction: "INBOUND" | "OUTBOUND" | "INTERNAL";
     content: string;
+    externalMessageId?: string | null;
     externalUpdateId?: bigint | null;
+    externalReplyToId?: string | null;
     deliveryStatus?: string;
+    metadata?: Prisma.InputJsonValue;
     now: Date;
   },
 ): Promise<void> {
@@ -517,10 +534,22 @@ async function appendTelegramTimelineTx(
       channel: params.senderRole === "SYSTEM" && params.direction === "INTERNAL" ? "SYSTEM" : "TELEGRAM",
       direction: params.direction,
       content: params.content,
-      deliveryStatus: params.deliveryStatus ?? "RECORDED",
+      ...(params.metadata !== undefined ? { metadata: params.metadata } : {}),
+      deliveryStatus: params.deliveryStatus ?? "DELIVERED",
+      externalMessageId: params.externalMessageId ?? null,
       externalUpdateId: params.externalUpdateId ?? null,
       externalChatId: params.link.telegramChatId,
+      externalReplyToId: params.externalReplyToId ?? null,
       createdAt: params.now,
+    },
+  });
+
+  await tx.verificationRequest.update({
+    where: { id: params.verificationRequestId },
+    data: {
+      lastMessageAt: params.now,
+      lastMessageSenderRole: params.senderRole,
+      ...(params.senderRole === "HOLDER" ? { holderReadAt: params.now } : {}),
     },
   });
 }
@@ -1061,10 +1090,188 @@ async function handleMessageTx(
   });
 
   if (!candidate) {
+    // No active multi-step question is open; accept free-text replies,
+    // `/reply V-XXXX ...`, or Telegram `reply_to_message` replies tied to a
+    // VerificationRequest owned by this linked holder.
+    let targetId: string | null = null;
+    let messageBody = text;
+    let matchedVia: "reply_command" | "reply_to_message" | "latest_open_thread" | null = null;
+
+    const cmdMatch =
+      /^\/reply(?:@\w+)?\s+(V-[A-Z0-9]+)\s+([\s\S]+)$/i.exec(text) ??
+      /^(V-[A-Z0-9]+)\s*:\s*([\s\S]+)$/i.exec(text);
+
+    if (cmdMatch) {
+      const ref = cmdMatch[1].toUpperCase();
+      messageBody = cmdMatch[2].trim();
+      const target = await tx.verificationRequest.findUnique({
+        where: { reference: ref },
+        select: { id: true, holderId: true },
+      });
+      if (!target || target.holderId !== link.holderId) {
+        if (target && target.holderId !== link.holderId) {
+          await tx.auditLog.create({
+            data: {
+              action: "telegram.message.rejected",
+              entityType: "VerificationRequest",
+              entityId: target.id,
+              actorId: null,
+              summary: "Telegram message rejected: linked holder does not own the referenced verification.",
+              metadata: {
+                reason: "wrong_holder",
+                verificationRequestId: target.id,
+                reference: ref,
+                holderId: target.holderId,
+                linkedHolderId: link.holderId,
+                telegramUserId: link.telegramUserId,
+                telegramChatId: link.telegramChatId,
+              },
+            },
+          });
+        }
+        replies.push({
+          kind: "message",
+          chatId: update.chatId,
+          text: `Verification ${ref} was not found for this holder account.`,
+        });
+        return;
+      }
+      targetId = target.id;
+      matchedVia = "reply_command";
+    } else if (update.replyToMessageId) {
+      const repliedMsg = await tx.verificationMessage.findFirst({
+        where: {
+          externalChatId: update.chatId,
+          externalMessageId: update.replyToMessageId,
+          verificationRequest: { holderId: link.holderId },
+        },
+        select: { verificationRequestId: true },
+        orderBy: [{ createdAt: "desc" }],
+      });
+      if (repliedMsg) {
+        targetId = repliedMsg.verificationRequestId;
+        matchedVia = "reply_to_message";
+      } else {
+        const repliedVr = await tx.verificationRequest.findFirst({
+          where: {
+            holderId: link.holderId,
+            notificationChatId: update.chatId,
+            notificationMessageId: update.replyToMessageId,
+          },
+          select: { id: true },
+        });
+        if (repliedVr) {
+          targetId = repliedVr.id;
+          matchedVia = "reply_to_message";
+        }
+      }
+    }
+
+    if (!targetId) {
+      const openThread = await tx.verificationRequest.findFirst({
+        where: {
+          holderId: link.holderId,
+          status: { in: ["PENDING", "NEEDS_CLARIFICATION"] },
+        },
+        select: { id: true },
+        orderBy: [{ lastMessageAt: "desc" }, { requestedAt: "desc" }, { id: "desc" }],
+      });
+      if (openThread) {
+        targetId = openThread.id;
+        matchedVia = "latest_open_thread";
+      }
+    }
+
+    if (!targetId) {
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "No open verification request is active. Reply directly to a SpareAid check message in Telegram, or send /reply V-XXXX your message.",
+      });
+      return;
+    }
+
+    const cleanBody = messageBody.trim();
+    if (!cleanBody) {
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "Include a message after the verification reference, for example: /reply V-1234 Checking shelf B2 now.",
+      });
+      return;
+    }
+    if (cleanBody.length > 1000) {
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "That reply is too long. Please keep Telegram messages to 1,000 characters or fewer.",
+      });
+      return;
+    }
+
+    await tx.$queryRaw`
+      SELECT "id" FROM "VerificationRequest" WHERE "id" = ${targetId} FOR UPDATE
+    `;
+
+    const row = await loadRequestWithRelationsTx(tx, targetId);
+    if (!row || row.holderId !== link.holderId) {
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: "Verification request not found for this holder.",
+      });
+      return;
+    }
+    if (row.status === "CANCELLED") {
+      replies.push({
+        kind: "message",
+        chatId: update.chatId,
+        text: `Verification ${row.reference} was cancelled and can no longer receive replies.`,
+      });
+      return;
+    }
+
+    await appendTelegramTimelineTx(tx, {
+      verificationRequestId: row.id,
+      link,
+      senderRole: "HOLDER",
+      direction: "INBOUND",
+      content: cleanBody,
+      externalMessageId: update.messageId ?? null,
+      externalUpdateId: BigInt(update.updateId),
+      externalReplyToId: update.replyToMessageId ?? null,
+      deliveryStatus: "DELIVERED",
+      metadata: {
+        via: matchedVia ?? "latest_open_thread",
+        replyType: row.status === "NEEDS_CLARIFICATION" ? "clarification" : "message",
+      },
+      now,
+    });
+
+    await tx.auditLog.create({
+      data: {
+        action: "verification.telegram.message_received",
+        entityType: "VerificationRequest",
+        entityId: row.id,
+        actorId: null,
+        summary: `Holder ${row.holder.code} replied on verification ${row.reference} via Telegram.`,
+        metadata: {
+          verificationRequestId: row.id,
+          reference: row.reference,
+          requestId: row.requestId,
+          holderId: row.holderId,
+          via: matchedVia,
+          externalUpdateId: String(update.updateId),
+          telegramUserId: link.telegramUserId,
+          telegramChatId: link.telegramChatId,
+        },
+      },
+    });
+
     replies.push({
       kind: "message",
       chatId: update.chatId,
-      text: "There is no open verification question for this holder. When a stock check arrives, choose a button and follow the questions.",
+      text: `Recorded your message on ${row.reference} (${row.request.reference}). The engineer will see it in SpareAid.`,
     });
     return;
   }

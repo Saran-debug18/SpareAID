@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { requireAdmin } from "~/lib/admin-auth";
 import { getDb } from "~/lib/db";
-import { apiFailure, apiSuccess } from "~/lib/http";
+import { apiSuccess } from "~/lib/http";
 import { expireOverdueReservations } from "~/lib/reservations/service";
 import { handleRouteError } from "~/lib/route-error";
 
@@ -38,7 +38,7 @@ function hasValidCronSecret(request: Request): boolean {
   return sameToken(auth.slice("Bearer ".length), secret);
 }
 
-export async function POST(request: Request) {
+async function handleExpire(request: Request) {
   try {
     if (!hasValidCronSecret(request)) {
       const admin = await requireAdmin(request);
@@ -58,6 +58,10 @@ export async function POST(request: Request) {
   }
 }
 
-export async function GET() {
-  return apiFailure(405, "FORBIDDEN", "Use POST to trigger reservation expiry.");
+export async function POST(request: Request) {
+  return handleExpire(request);
+}
+
+export async function GET(request: Request) {
+  return handleExpire(request);
 }

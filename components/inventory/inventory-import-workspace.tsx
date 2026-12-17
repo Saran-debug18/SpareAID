@@ -108,6 +108,8 @@ export function InventoryImportWorkspace({
   const [detail, setDetail] = useState<ImportBatchDetailDto | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -251,6 +253,34 @@ export function InventoryImportWorkspace({
     await Promise.all([refreshDetail(selectedId), loadBatches()]);
   }
 
+  async function handleRetryBatch(batchId: string) {
+    setRetrying(true);
+    setRetryError(null);
+    try {
+      const response = await fetch(
+        `/api/inventory/imports/${encodeURIComponent(batchId)}/retry`,
+        { method: "POST" },
+      );
+      const body = await response.json().catch(() => null);
+      if (!response.ok || !body?.data) {
+        setRetryError(
+          body?.error?.message ?? "Could not retry AI extraction for this batch.",
+        );
+        return;
+      }
+      const nextSummary = body.data as ImportBatchSummaryDto;
+      setBatches((prev) => upsertBatch(prev, nextSummary));
+      setDetail((prev) =>
+        prev && prev.id === batchId ? { ...prev, ...nextSummary } : prev,
+      );
+      await refreshDetail(batchId);
+    } catch {
+      setRetryError("Could not reach the import retry API.");
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
       <form onSubmit={handleUpload}>
@@ -377,8 +407,19 @@ export function InventoryImportWorkspace({
           bodyClassName="p-0"
           action={
             detail ? (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <StatusPill tone={statusTone(detail.status)}>{statusLabel[detail.status]}</StatusPill>
+                {detail.status === "FAILED" || detail.stale ? (
+                  <button
+                    type="button"
+                    disabled={retrying}
+                    onClick={() => void handleRetryBatch(detail.id)}
+                    className={`${btn.dark} px-2.5 py-1.5 text-[9px] disabled:opacity-40`}
+                  >
+                    <RefreshCw aria-hidden="true" className="h-3 w-3" />
+                    {retrying ? "Retrying…" : "Retry extraction"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => void refreshDetail(detail.id)}
@@ -440,6 +481,11 @@ export function InventoryImportWorkspace({
                 {detail.errorMessage ? (
                   <p role="alert" className="mt-2.5 border border-charcoal bg-charcoal px-3 py-2 font-mono text-[9px] uppercase leading-relaxed tracking-label text-ivory">
                     {detail.errorMessage}
+                  </p>
+                ) : null}
+                {retryError ? (
+                  <p role="alert" className="mt-2.5 border border-safety-ink/60 bg-safety/[0.08] px-3 py-2 font-mono text-[9px] uppercase leading-relaxed tracking-label text-safety-ink">
+                    {retryError}
                   </p>
                 ) : null}
                 {!detail.headersDetected ? (

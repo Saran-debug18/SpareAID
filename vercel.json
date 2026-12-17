@@ -1,4 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "regions": ["bom1"]
+  "regions": ["bom1"],
+  "crons": [
+    {
+      "path": "/api/reservations/expire",
+      "schedule": "0 0 * * *"
+    },
+    {
+      "path": "/api/telegram/outbox",
+      "schedule": "0 1 * * *"
+    }
+  ]
 }

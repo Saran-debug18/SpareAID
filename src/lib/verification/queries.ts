@@ -48,7 +48,7 @@ export async function listScopedVerifications(
       orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
       take: 50,
     });
-    return rows.map((row) => serializeVerificationForEngineer(row, now));
+    return rows.map((row) => serializeVerificationForEngineer(row, now, "ENGINEER"));
   }
 
   await expireOverdueVerifications(db, {}, now);
@@ -57,7 +57,7 @@ export async function listScopedVerifications(
     orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
     take: 50,
   });
-  return rows.map((row) => serializeVerificationForEngineer(row, now));
+  return rows.map((row) => serializeVerificationForEngineer(row, now, user.role === "ADMIN" || user.role === "COORDINATOR" ? user.role : "ENGINEER"));
 }
 
 /** Verification list for one request, for the owning engineer or an admin. */

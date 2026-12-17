@@ -2,6 +2,7 @@ import { z } from "zod";
 import { requireSession } from "~/lib/auth";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { enforceRateLimit, rateLimitMaxFromEnv } from "~/lib/rate-limit";
 import { handleRouteError } from "~/lib/route-error";
 import { requestIdParamsSchema } from "~/lib/validation/match";
 import { listRequestVerifications } from "~/lib/verification/queries";
@@ -133,6 +134,15 @@ export async function POST(request: Request, context: RouteContext) {
     if (!body.success) return validationFailure(body.error);
 
     const db = getDb();
+    const rateCheck = await enforceRateLimit(db, {
+      scope: "verification:create:user",
+      identifier: access.user.id,
+      limit: rateLimitMaxFromEnv("RATE_LIMIT_VERIFICATION_MAX", 40),
+      windowMs: 5 * 60_000,
+      message: "Too many verification requests created in a short window. Wait before creating more.",
+    });
+    if (!rateCheck.ok) return rateCheck.response;
+
     const result = await createVerificationRequest(db, {
       requestId: params.data.id,
       inventoryItemId: body.data.inventoryItemId,

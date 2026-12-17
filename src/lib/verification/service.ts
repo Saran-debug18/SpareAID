@@ -4,18 +4,20 @@ import { createMatchService } from "../matching-service/service.ts";
 import { createPrismaMatchRepository } from "../matching-service/prisma-repository.ts";
 import { normalizeDesignation } from "../normalize.ts";
 import { createReference } from "../reference.ts";
-import { expireOverdueReservationsForItemTx } from "../reservations/service.ts";
 import {
-  getTelegramConfig,
+  expireOverdueReservations,
+  expireOverdueReservationsForItemTx,
+} from "../reservations/service.ts";
+import {
   getTelegramLinkConfig,
   TELEGRAM_DEFAULT_VERIFICATION_TTL_MINUTES,
-  type TelegramConfig,
 } from "../telegram/config.ts";
+import type { TelegramInlineKeyboard } from "../telegram/client.ts";
 import {
-  sendTelegramMessageWithRetry,
-  TelegramDeliveryError,
-  type TelegramInlineKeyboard,
-} from "../telegram/client.ts";
+  enqueueTelegramOutboxTx,
+  flushTelegramOutbox,
+  optionalTelegramConfigForOutbox,
+} from "../telegram/outbox.ts";
 
 const VERIFICATION_TX_OPTIONS = { maxWait: 15_000, timeout: 15_000 } as const;
 
@@ -117,6 +119,38 @@ export function serializeVerificationMessage(
   };
 }
 
+function computeUnreadCount(
+  row: VerificationRequestWithRelations,
+  viewerRole: "HOLDER" | "ENGINEER" | "OTHER",
+): number {
+  if (viewerRole === "OTHER") return 0;
+  if (viewerRole === "ENGINEER") {
+    const readAt = row.engineerReadAt ? row.engineerReadAt.getTime() : row.requestedAt.getTime();
+    let count = 0;
+    for (const msg of row.messages) {
+      const fromOtherParty =
+        msg.direction === "INBOUND" ||
+        (msg.channel === "SYSTEM" && msg.direction === "INTERNAL");
+      if (fromOtherParty && msg.createdAt.getTime() > readAt) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  const readAt = row.holderReadAt ? row.holderReadAt.getTime() : 0;
+  let count = 0;
+  for (const msg of row.messages) {
+    const fromRequesterSide =
+      (msg.direction === "OUTBOUND" && msg.channel === "IN_APP") ||
+      (msg.channel === "SYSTEM" && msg.direction === "INTERNAL");
+    if (fromRequesterSide && msg.createdAt.getTime() > readAt) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export type VerificationRequestWithRelations = Prisma.VerificationRequestGetPayload<{
   include: typeof verificationInclude;
 }>;
@@ -141,9 +175,10 @@ export function effectiveVerificationStatus(
   return row.status as EffectiveVerificationStatus;
 }
 
-export function serializeVerificationForHolder(
+function serializeVerificationBase(
   row: VerificationRequestWithRelations,
-  now: Date = new Date(),
+  now: Date,
+  viewerRole: "HOLDER" | "ENGINEER" | "OTHER",
 ) {
   const status = effectiveVerificationStatus(row, now);
   return {
@@ -165,6 +200,11 @@ export function serializeVerificationForHolder(
     deliverySentAt: row.notificationSentAt
       ? row.notificationSentAt.toISOString()
       : null,
+    lastMessageAt: row.lastMessageAt
+      ? row.lastMessageAt.toISOString()
+      : row.requestedAt.toISOString(),
+    lastMessageSenderRole: row.lastMessageSenderRole ?? null,
+    unreadCount: computeUnreadCount(row, viewerRole),
     request: {
       id: row.request.id,
       reference: row.request.reference,
@@ -199,12 +239,20 @@ export function serializeVerificationForHolder(
   };
 }
 
-export function serializeVerificationForEngineer(
+export function serializeVerificationForHolder(
   row: VerificationRequestWithRelations,
   now: Date = new Date(),
 ) {
+  return serializeVerificationBase(row, now, "HOLDER");
+}
+
+export function serializeVerificationForEngineer(
+  row: VerificationRequestWithRelations,
+  now: Date = new Date(),
+  viewerRole: "ENGINEER" | "ADMIN" | "COORDINATOR" = "ENGINEER",
+) {
   return {
-    ...serializeVerificationForHolder(row, now),
+    ...serializeVerificationBase(row, now, viewerRole === "ENGINEER" ? "ENGINEER" : "OTHER"),
     holder: { id: row.holder.id, code: row.holder.code, name: row.holder.name },
   };
 }
@@ -223,62 +271,115 @@ export async function expireOverdueVerifications(
       ...(filter.requestId ? { requestId: filter.requestId } : {}),
       ...(filter.id ? { id: filter.id } : {}),
     },
-    select: {
-      id: true,
-      reference: true,
-      requestId: true,
-      holderId: true,
-      inventoryItemId: true,
-      expiresAt: true,
-    },
+    select: { id: true },
+    orderBy: [{ expiresAt: "asc" }, { id: "asc" }],
+    take: 50,
   });
 
-  let expired = 0;
-  for (const row of rows) {
-    const changed = await db.$transaction(async (tx) => {
-      const result = await tx.verificationRequest.updateMany({
-        where: { id: row.id, status: "PENDING", expiresAt: { lte: now } },
-        data: {
-          status: "TIMED_OUT",
-          conversationStep: "NONE",
-          conversationAction: null,
-          conversationUpdatedAt: now,
-        },
+  if (rows.length === 0) return 0;
+
+  const candidateIds = rows.map((r) => r.id);
+  const telegramConfig = optionalTelegramConfigForOutbox();
+
+  const { expiredCount, outboxIds } = await db.$transaction(async (tx) => {
+    const transitioned = await tx.$queryRaw<
+      {
+        id: string;
+        reference: string;
+        requestId: string;
+        holderId: string;
+        inventoryItemId: string | null;
+        expiresAt: Date;
+      }[]
+    >`
+      UPDATE "VerificationRequest"
+      SET
+        "status" = 'TIMED_OUT'::"VerificationStatus",
+        "conversationStep" = 'NONE'::"TelegramConversationStep",
+        "conversationAction" = NULL,
+        "conversationUpdatedAt" = ${now},
+        "lastMessageAt" = ${now},
+        "lastMessageSenderRole" = 'SYSTEM'::"VerificationMessageSenderRole",
+        "updatedAt" = ${now}
+      WHERE "id" = ANY(${candidateIds})
+        AND "status" = 'PENDING'::"VerificationStatus"
+        AND "expiresAt" <= ${now}
+      RETURNING "id", "reference", "requestId", "holderId", "inventoryItemId", "expiresAt"
+    `;
+
+    if (transitioned.length === 0) {
+      return { expiredCount: 0, outboxIds: [] as string[] };
+    }
+
+    await tx.auditLog.createMany({
+      data: transitioned.map((row) => ({
+        action: "verification.expired",
+        entityType: "VerificationRequest",
+        entityId: row.id,
+        actorId: null,
+        summary: `Verification request ${row.reference} expired before a holder answer.`,
+        metadata: {
+          reference: row.reference,
+          requestId: row.requestId,
+          holderId: row.holderId,
+          inventoryItemId: row.inventoryItemId,
+          expiresAt: new Date(row.expiresAt).toISOString(),
+        } as Prisma.InputJsonValue,
+      })),
+    });
+
+    await tx.verificationMessage.createMany({
+      data: transitioned.map((row) => ({
+        verificationRequestId: row.id,
+        senderUserId: null,
+        senderLabel: "SpareAid",
+        senderRole: "SYSTEM",
+        channel: "SYSTEM",
+        direction: "INTERNAL",
+        content: `Verification ${row.reference} expired without a holder answer.`,
+        deliveryStatus: "EXPIRED",
+        createdAt: now,
+      })),
+    });
+
+    const queuedIds: string[] = [];
+    if (telegramConfig) {
+      const holderIds = Array.from(new Set(transitioned.map((r) => r.holderId)));
+      const links = await tx.telegramAccountLink.findMany({
+        where: { holderId: { in: holderIds } },
+        select: { holderId: true, telegramChatId: true },
       });
-      if (result.count !== 1) return false;
-      await tx.auditLog.create({
-        data: {
-          action: "verification.expired",
-          entityType: "VerificationRequest",
-          entityId: row.id,
-          actorId: null,
-          summary: `Verification request ${row.reference} expired before a holder answer.`,
-          metadata: {
-            reference: row.reference,
-            requestId: row.requestId,
-            holderId: row.holderId,
-            inventoryItemId: row.inventoryItemId,
-            expiresAt: row.expiresAt.toISOString(),
-          },
-        },
-      });
-      await tx.verificationMessage.create({
-        data: {
+      const chatByHolder = new Map(links.map((l) => [l.holderId, l.telegramChatId]));
+      for (const row of transitioned) {
+        const chatId = chatByHolder.get(row.holderId);
+        if (!chatId) continue;
+        const job = await enqueueTelegramOutboxTx(tx, {
           verificationRequestId: row.id,
-          senderUserId: null,
-          senderLabel: "SpareAid",
-          senderRole: "SYSTEM",
-          channel: "SYSTEM",
-          direction: "INTERNAL",
-          content: `Verification ${row.reference} expired without a holder answer.`,
-          deliveryStatus: "EXPIRED",
-        },
-      });
-      return true;
-    }, VERIFICATION_TX_OPTIONS);
-    if (changed) expired += 1;
+          holderId: row.holderId,
+          chatId,
+          kind: "STATUS_UPDATE",
+          idempotencyKey: `vr:expired:${row.id}:${new Date(row.expiresAt).toISOString()}`,
+          payload: {
+            text: `SpareAid check ${row.reference} has expired without a response.`,
+          },
+          now,
+        });
+        queuedIds.push(job.id);
+      }
+    }
+
+    return { expiredCount: transitioned.length, outboxIds: queuedIds };
+  }, VERIFICATION_TX_OPTIONS);
+
+  for (const outboxId of outboxIds) {
+    await flushTelegramOutbox(db, {
+      outboxId,
+      config: telegramConfig,
+      immediateAttempts: 1,
+      now,
+    });
   }
-  return expired;
+  return expiredCount;
 }
 
 // --------------------------------------------------------- messages ---
@@ -567,6 +668,8 @@ export async function finalizeVerificationResponseTx(
         conversationStep: "NONE",
         conversationAction: null,
         conversationUpdatedAt: now,
+        lastMessageAt: now,
+        lastMessageSenderRole: "SYSTEM",
       },
     });
     await tx.auditLog.create({
@@ -595,6 +698,7 @@ export async function finalizeVerificationResponseTx(
         direction: "INTERNAL",
         content: `Verification ${row.reference} expired before a holder response was submitted.`,
         deliveryStatus: "EXPIRED",
+        createdAt: now,
       },
     });
     return {
@@ -712,6 +816,9 @@ export async function finalizeVerificationResponseTx(
       draftQuantity: null,
       draftCondition: null,
       conversationUpdatedAt: now,
+      lastMessageAt: now,
+      lastMessageSenderRole: "HOLDER",
+      holderReadAt: now,
     },
   });
 
@@ -843,6 +950,32 @@ export async function finalizeVerificationResponseTx(
     },
   });
 
+  if (!isTelegram && optionalTelegramConfigForOutbox()) {
+    const link = await tx.telegramAccountLink.findUnique({
+      where: { holderId: row.holderId },
+      select: { telegramChatId: true },
+    });
+    if (link) {
+      await enqueueTelegramOutboxTx(tx, {
+        verificationRequestId: row.id,
+        holderId: row.holderId,
+        chatId: link.telegramChatId,
+        kind: "STATUS_UPDATE",
+        idempotencyKey: `vr:inapp-answer:${row.id}`,
+        payload: {
+          text: [
+            `SpareAid stock check ${row.reference} (${row.request.reference}) updated via web app: ${input.outcome}.`,
+            ...(cleanDesignation ? [`Designation: ${cleanDesignation}`] : []),
+            ...(quantity !== null ? [`Quantity: ${quantity} pcs`] : []),
+            ...(input.confirmedCondition ? [`Condition: ${input.confirmedCondition}`] : []),
+            ...(cleanNote ? [`Note: ${cleanNote}`] : []),
+          ].join("\n"),
+        },
+        now,
+      });
+    }
+  }
+
   const updated = await tx.verificationRequest.findUniqueOrThrow({
     where: { id: row.id },
     include: verificationInclude,
@@ -895,6 +1028,7 @@ export async function submitInAppVerificationResponse(
   },
 ) {
   try {
+    const now = params.now ?? new Date();
     const row = await finalizeVerificationResponse(db, {
       verificationRequestId: params.verificationRequestId,
       responderUser: params.responderUser,
@@ -903,9 +1037,18 @@ export async function submitInAppVerificationResponse(
       confirmedQuantity: params.confirmedQuantity,
       confirmedCondition: params.confirmedCondition,
       note: params.note,
-      now: params.now,
+      now,
     });
-    return serializeVerificationForHolder(row, params.now ?? new Date());
+    const telegramConfig = optionalTelegramConfigForOutbox();
+    if (telegramConfig) {
+      await flushTelegramOutbox(db, {
+        verificationRequestId: row.id,
+        config: telegramConfig,
+        immediateAttempts: 1,
+        now,
+      });
+    }
+    return serializeVerificationForHolder(row, now);
   } catch (error) {
     if (error instanceof VerificationAnswerError) {
       const status =
@@ -930,9 +1073,47 @@ export async function submitInAppVerificationResponse(
   }
 }
 
+const DEFAULT_MESSAGE_MAX_PER_MINUTE = 20;
+
+function messageRateLimitMax(): number {
+  const raw = Number(
+    process.env.VERIFICATION_MESSAGE_MAX_PER_MINUTE ?? DEFAULT_MESSAGE_MAX_PER_MINUTE,
+  );
+  if (!Number.isFinite(raw) || raw < 1) return DEFAULT_MESSAGE_MAX_PER_MINUTE;
+  return Math.min(200, Math.floor(raw));
+}
+
+export function buildOutboundTelegramNote(params: {
+  reference: string;
+  requestReference: string;
+  designation: string;
+  senderName: string;
+  senderRole: UserRole;
+  content: string;
+}): string {
+  const roleTitle =
+    params.senderRole === "ADMIN"
+      ? "Admin"
+      : params.senderRole === "COORDINATOR"
+        ? "Coordinator"
+        : "Engineer";
+  return [
+    `SpareAid update on check ${params.reference} (${params.requestReference})`,
+    `Part: ${params.designation}`,
+    `From: ${params.senderName} (${roleTitle})`,
+    "",
+    params.content,
+    "",
+    `Reply directly to this message in Telegram (or start with /reply ${params.reference} ...) to respond.`,
+  ].join("\n");
+}
+
 /**
  * Append a message tied strictly to an existing VerificationRequest.
  * Plain messages never alter stock quantities or verification outcomes.
+ * When sent by an engineer/coordinator/admin for a holder with linked Telegram,
+ * an outbound delivery job is enqueued in the same transaction and flushed
+ * post-commit via the transactional outbox without ever rolling back the note.
  */
 export async function postVerificationMessage(
   db: PrismaClient,
@@ -958,15 +1139,35 @@ export async function postVerificationMessage(
     );
   }
 
-  return db.$transaction(async (tx) => {
+  const maxPerMinute = messageRateLimitMax();
+  const windowStart = new Date(now.getTime() - 60_000);
+  const recentCount = await db.verificationMessage.count({
+    where: {
+      senderUserId: params.user.id,
+      createdAt: { gte: windowStart },
+    },
+  });
+  if (recentCount >= maxPerMinute) {
+    throw new VerificationServiceError(
+      429,
+      "RATE_LIMITED",
+      "Too many messages sent in a short window. Wait a moment before sending another message.",
+    );
+  }
+
+  const telegramConfig = optionalTelegramConfigForOutbox();
+
+  const { message, outboxId } = await db.$transaction(async (tx) => {
     const vr = await tx.verificationRequest.findUnique({
       where: { id: params.verificationRequestId },
       select: {
         id: true,
         reference: true,
+        status: true,
         holderId: true,
         requestId: true,
-        request: { select: { requesterId: true } },
+        request: { select: { reference: true, requesterId: true, designation: true } },
+        inventoryItem: { select: { designation: true } },
       },
     });
     if (!vr) {
@@ -1001,6 +1202,16 @@ export async function postVerificationMessage(
       );
     }
 
+    const isHolder = params.user.role === "HOLDER";
+    const link =
+      !isHolder && telegramConfig
+        ? await tx.telegramAccountLink.findUnique({
+            where: { holderId: vr.holderId },
+            select: { telegramChatId: true },
+          })
+        : null;
+    const willQueueTelegram = Boolean(link && telegramConfig);
+
     const msg = await tx.verificationMessage.create({
       data: {
         verificationRequestId: vr.id,
@@ -1008,10 +1219,21 @@ export async function postVerificationMessage(
         senderLabel: params.user.name.slice(0, 160),
         senderRole: params.user.role,
         channel: "IN_APP",
-        direction: params.user.role === "HOLDER" ? "INBOUND" : "OUTBOUND",
+        direction: isHolder ? "INBOUND" : "OUTBOUND",
         content: cleanContent,
-        deliveryStatus: "IN_APP_ONLY",
+        deliveryStatus: willQueueTelegram ? "SENT" : "IN_APP_ONLY",
+        externalChatId: link?.telegramChatId ?? null,
         createdAt: now,
+      },
+    });
+
+    await tx.verificationRequest.update({
+      where: { id: vr.id },
+      data: {
+        lastMessageAt: now,
+        lastMessageSenderRole: params.user.role,
+        ...(isHolder ? { holderReadAt: now } : {}),
+        ...(params.user.role === "ENGINEER" ? { engineerReadAt: now } : {}),
       },
     });
 
@@ -1028,12 +1250,170 @@ export async function postVerificationMessage(
           messageId: msg.id,
           channel: "IN_APP",
           senderRole: params.user.role,
+          telegramQueued: willQueueTelegram,
         },
       },
     });
 
-    return serializeVerificationMessage(msg);
+    let createdOutboxId: string | null = null;
+    if (link && telegramConfig) {
+      const designation = vr.inventoryItem?.designation ?? vr.request.designation;
+      const text = buildOutboundTelegramNote({
+        reference: vr.reference,
+        requestReference: vr.request.reference,
+        designation,
+        senderName: params.user.name,
+        senderRole: params.user.role,
+        content: cleanContent,
+      });
+      const outbox = await enqueueTelegramOutboxTx(tx, {
+        verificationRequestId: vr.id,
+        verificationMessageId: msg.id,
+        holderId: vr.holderId,
+        chatId: link.telegramChatId,
+        kind: "OUTBOUND_MESSAGE",
+        idempotencyKey: `msg:${msg.id}`,
+        payload: {
+          text,
+          ...(vr.status === "PENDING"
+            ? { replyMarkup: { inline_keyboard: buildVerificationKeyboard(vr.id) } }
+            : {}),
+        },
+        now,
+      });
+      createdOutboxId = outbox.id;
+    }
+
+    return { message: msg, outboxId: createdOutboxId };
   }, VERIFICATION_TX_OPTIONS);
+
+  if (outboxId && telegramConfig) {
+    await flushTelegramOutbox(db, {
+      outboxId,
+      config: telegramConfig,
+      immediateAttempts: Math.min(2, telegramConfig.maxSendAttempts),
+      now,
+    });
+    const refreshed = await db.verificationMessage.findUnique({
+      where: { id: message.id },
+    });
+    if (refreshed) return serializeVerificationMessage(refreshed);
+  }
+
+  return serializeVerificationMessage(message);
+}
+
+/** Mark one verification thread as read for the signed-in ENGINEER or HOLDER. */
+export async function markVerificationRead(
+  db: PrismaClient,
+  params: {
+    verificationRequestId: string;
+    user: {
+      id: string;
+      role: UserRole;
+      holderId: string | null;
+    };
+    now?: Date;
+  },
+) {
+  const now = params.now ?? new Date();
+  const vr = await db.verificationRequest.findUnique({
+    where: { id: params.verificationRequestId },
+    select: {
+      id: true,
+      holderId: true,
+      request: { select: { requesterId: true } },
+    },
+  });
+  if (!vr) {
+    throw new VerificationServiceError(
+      404,
+      "NOT_FOUND",
+      "Verification request not found.",
+    );
+  }
+
+  if (params.user.role === "HOLDER") {
+    if (!params.user.holderId || vr.holderId !== params.user.holderId) {
+      throw new VerificationServiceError(
+        403,
+        "FORBIDDEN",
+        "You can only mark verification requests belonging to your own holder.",
+      );
+    }
+    await db.verificationRequest.update({
+      where: { id: vr.id },
+      data: { holderReadAt: now },
+    });
+  } else if (params.user.role === "ENGINEER") {
+    if (vr.request.requesterId !== params.user.id) {
+      throw new VerificationServiceError(
+        403,
+        "FORBIDDEN",
+        "You can only mark verification requests for your own spare requests.",
+      );
+    }
+    await db.verificationRequest.update({
+      where: { id: vr.id },
+      data: { engineerReadAt: now },
+    });
+  } else if (params.user.role !== "ADMIN" && params.user.role !== "COORDINATOR") {
+    throw new VerificationServiceError(403, "FORBIDDEN", "Not authorized.");
+  }
+
+  return { id: vr.id, readAt: now.toISOString(), unreadCount: 0 };
+}
+
+/** Count unread verification messages across the user's scoped verification queue. */
+export async function countUnreadVerifications(
+  db: PrismaClient,
+  user: { id: string; role: UserRole; holderId: string | null },
+): Promise<{ unreadMessages: number; unreadThreads: number }> {
+  if (user.role === "HOLDER") {
+    if (!user.holderId) return { unreadMessages: 0, unreadThreads: 0 };
+    const rows = await db.$queryRaw<{ msg_count: number; thread_count: number }[]>`
+      SELECT
+        COUNT(m."id")::int AS msg_count,
+        COUNT(DISTINCT vr."id")::int AS thread_count
+      FROM "VerificationRequest" vr
+      JOIN "VerificationMessage" m ON m."verificationRequestId" = vr."id"
+      WHERE vr."holderId" = ${user.holderId}
+        AND (
+          (m."direction" = 'OUTBOUND'::"VerificationMessageDirection" AND m."channel" = 'IN_APP'::"VerificationChannel")
+          OR (m."channel" = 'SYSTEM'::"VerificationChannel" AND m."direction" = 'INTERNAL'::"VerificationMessageDirection")
+        )
+        AND (vr."holderReadAt" IS NULL OR m."createdAt" > vr."holderReadAt")
+    `;
+    const first = rows[0];
+    return {
+      unreadMessages: Number(first?.msg_count ?? 0),
+      unreadThreads: Number(first?.thread_count ?? 0),
+    };
+  }
+
+  if (user.role === "ENGINEER") {
+    const rows = await db.$queryRaw<{ msg_count: number; thread_count: number }[]>`
+      SELECT
+        COUNT(m."id")::int AS msg_count,
+        COUNT(DISTINCT vr."id")::int AS thread_count
+      FROM "VerificationRequest" vr
+      JOIN "SpareRequest" sr ON sr."id" = vr."requestId"
+      JOIN "VerificationMessage" m ON m."verificationRequestId" = vr."id"
+      WHERE sr."requesterId" = ${user.id}
+        AND (
+          m."direction" = 'INBOUND'::"VerificationMessageDirection"
+          OR (m."channel" = 'SYSTEM'::"VerificationChannel" AND m."direction" = 'INTERNAL'::"VerificationMessageDirection")
+        )
+        AND m."createdAt" > COALESCE(vr."engineerReadAt", vr."requestedAt")
+    `;
+    const first = rows[0];
+    return {
+      unreadMessages: Number(first?.msg_count ?? 0),
+      unreadThreads: Number(first?.thread_count ?? 0),
+    };
+  }
+
+  return { unreadMessages: 0, unreadThreads: 0 };
 }
 
 // ------------------------------------------------- request creation ---
@@ -1056,27 +1436,13 @@ function verificationTtlMinutes(): number {
   }
 }
 
-function optionalTelegramConfig(): TelegramConfig | null {
-  try {
-    return getTelegramConfig();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Create or retry a physical verification request for one eligible MA-1.2 match.
- * Works completely without Telegram; when Telegram is configured and the holder
- * has a linked chat, an optional Telegram notification is also sent without
- * ever blocking creation or in-app handling on delivery failures.
- */
 export async function createVerificationRequest(
   db: PrismaClient,
   params: { requestId: string; inventoryItemId: string; actor: Actor },
 ): Promise<CreateVerificationResult> {
   const now = new Date();
   const ttlMinutes = verificationTtlMinutes();
-  const telegramConfig = optionalTelegramConfig();
+  const telegramConfig = optionalTelegramConfigForOutbox();
 
   const request = await db.spareRequest.findUnique({
     where: { id: params.requestId },
@@ -1095,6 +1461,7 @@ export async function createVerificationRequest(
 
   let matches;
   try {
+    await expireOverdueReservations(db, { inventoryItemId: params.inventoryItemId }, now);
     const service = createMatchService(createPrismaMatchRepository(db));
     matches = await service.getMatches(params.requestId);
   } catch (error) {
@@ -1170,6 +1537,8 @@ export async function createVerificationRequest(
 
   let row: VerificationRequestWithRelations;
   let createdNew = false;
+  let queuedOutboxId: string | null = null;
+  const telegramMsgAt = new Date(now.getTime() + 1);
 
   if (existing) {
     if (existing.status === "PENDING") {
@@ -1190,13 +1559,61 @@ export async function createVerificationRequest(
           channel: existing.notificationStatus === "SENT" ? "telegram" : "in_app",
         };
       }
-      row = existing;
+      const idempotencyKey = `vr:${existing.id}:${existing.reference}`;
+      const existingOutbox = await db.telegramOutbox.findUnique({
+        where: { idempotencyKey },
+        select: { id: true },
+      });
+      if (existingOutbox) {
+        queuedOutboxId = existingOutbox.id;
+        row = existing;
+      } else {
+        const text = buildVerificationMessage({ reference: existing.reference, request, item });
+        const keyboard = buildVerificationKeyboard(existing.id);
+        const queued = await db.$transaction(async (tx) => {
+          const tgMsg = await tx.verificationMessage.create({
+            data: {
+              verificationRequestId: existing.id,
+              senderUserId: null,
+              senderLabel: "SpareAid Telegram Bot",
+              senderRole: "SYSTEM",
+              channel: "TELEGRAM",
+              direction: "OUTBOUND",
+              content: text,
+              deliveryStatus: "SENT",
+              externalChatId: link!.telegramChatId,
+              createdAt: now,
+            },
+          });
+          const job = await enqueueTelegramOutboxTx(tx, {
+            verificationRequestId: existing.id,
+            verificationMessageId: tgMsg.id,
+            holderId: item.holderId,
+            chatId: link!.telegramChatId,
+            kind: "VERIFICATION_REQUEST",
+            idempotencyKey,
+            payload: { text, replyMarkup: { inline_keyboard: keyboard } },
+            now,
+          });
+          const latest = await tx.verificationRequest.findUniqueOrThrow({
+            where: { id: existing.id },
+            include,
+          });
+          return { latest, outboxId: job.id };
+        }, VERIFICATION_TX_OPTIONS);
+        row = queued.latest;
+        queuedOutboxId = queued.outboxId;
+      }
     } else if (existing.status === "TIMED_OUT" || existing.status === "CANCELLED") {
-      row = await db.$transaction(async (tx) => {
+      const nextReference = createReference("V");
+      const text = buildVerificationMessage({ reference: nextReference, request, item });
+      const keyboard = buildVerificationKeyboard(existing.id);
+
+      const renewed = await db.$transaction(async (tx) => {
         const reset = await tx.verificationRequest.update({
           where: { id: existing.id },
           data: {
-            reference: createReference("V"),
+            reference: nextReference,
             inventoryItemId: item.id,
             status: "PENDING",
             requestedQuantity: request.quantity,
@@ -1211,7 +1628,7 @@ export async function createVerificationRequest(
             notificationStatus: "NOT_SENT",
             notificationAttempts: 0,
             notificationMessageId: null,
-            notificationChatId: null,
+            notificationChatId: link?.telegramChatId ?? null,
             notificationSentAt: null,
             notificationError: null,
             conversationStep: "NONE",
@@ -1220,6 +1637,10 @@ export async function createVerificationRequest(
             draftQuantity: null,
             draftCondition: null,
             conversationUpdatedAt: null,
+            engineerReadAt: actorRole === "ENGINEER" ? telegramMsgAt : null,
+            holderReadAt: null,
+            lastMessageAt: canSendTelegram ? telegramMsgAt : now,
+            lastMessageSenderRole: actorRole,
           },
           include,
         });
@@ -1253,7 +1674,7 @@ export async function createVerificationRequest(
             channel: "IN_APP",
             direction: "OUTBOUND",
             content: `Physical stock verification ${reset.reference} requested for ${item.designation} (${request.quantity} pcs).`,
-            deliveryStatus: canSendTelegram ? "PENDING_TELEGRAM" : "IN_APP_ONLY",
+            deliveryStatus: canSendTelegram ? "SENT" : "IN_APP_ONLY",
             metadata: {
               reference: reset.reference,
               requestReference: request.reference,
@@ -1264,11 +1685,44 @@ export async function createVerificationRequest(
             createdAt: now,
           },
         });
-        return tx.verificationRequest.findUniqueOrThrow({
+
+        let outboxId: string | null = null;
+        if (canSendTelegram && link) {
+          const tgMsg = await tx.verificationMessage.create({
+            data: {
+              verificationRequestId: reset.id,
+              senderUserId: null,
+              senderLabel: "SpareAid Telegram Bot",
+              senderRole: "SYSTEM",
+              channel: "TELEGRAM",
+              direction: "OUTBOUND",
+              content: text,
+              deliveryStatus: "SENT",
+              externalChatId: link.telegramChatId,
+              createdAt: telegramMsgAt,
+            },
+          });
+          const job = await enqueueTelegramOutboxTx(tx, {
+            verificationRequestId: reset.id,
+            verificationMessageId: tgMsg.id,
+            holderId: item.holderId,
+            chatId: link.telegramChatId,
+            kind: "VERIFICATION_REQUEST",
+            idempotencyKey: `vr:${reset.id}:${reset.reference}`,
+            payload: { text, replyMarkup: { inline_keyboard: keyboard } },
+            now,
+          });
+          outboxId = job.id;
+        }
+
+        const full = await tx.verificationRequest.findUniqueOrThrow({
           where: { id: reset.id },
           include,
         });
+        return { full, outboxId };
       }, VERIFICATION_TX_OPTIONS);
+      row = renewed.full;
+      queuedOutboxId = renewed.outboxId;
       createdNew = true;
     } else {
       throw new VerificationServiceError(
@@ -1279,10 +1733,11 @@ export async function createVerificationRequest(
       );
     }
   } else {
-    row = await db.$transaction(async (tx) => {
+    const newReference = createReference("V");
+    const createdBundle = await db.$transaction(async (tx) => {
       const created = await tx.verificationRequest.create({
         data: {
-          reference: createReference("V"),
+          reference: newReference,
           requestId: request.id,
           holderId: item.holderId,
           inventoryItemId: item.id,
@@ -1291,6 +1746,11 @@ export async function createVerificationRequest(
           requestedAt: now,
           expiresAt: new Date(now.getTime() + ttlMinutes * 60 * 1000),
           notificationStatus: "NOT_SENT",
+          notificationChatId: link?.telegramChatId ?? null,
+          engineerReadAt: actorRole === "ENGINEER" ? telegramMsgAt : null,
+          holderReadAt: null,
+          lastMessageAt: canSendTelegram ? telegramMsgAt : now,
+          lastMessageSenderRole: actorRole,
         },
         include,
       });
@@ -1323,7 +1783,7 @@ export async function createVerificationRequest(
           channel: "IN_APP",
           direction: "OUTBOUND",
           content: `Physical stock verification ${created.reference} requested for ${item.designation} (${request.quantity} pcs).`,
-          deliveryStatus: canSendTelegram ? "PENDING_TELEGRAM" : "IN_APP_ONLY",
+          deliveryStatus: canSendTelegram ? "SENT" : "IN_APP_ONLY",
           metadata: {
             reference: created.reference,
             requestReference: request.reference,
@@ -1333,16 +1793,51 @@ export async function createVerificationRequest(
           createdAt: now,
         },
       });
-      return tx.verificationRequest.findUniqueOrThrow({
+
+      let outboxId: string | null = null;
+      if (canSendTelegram && link) {
+        const text = buildVerificationMessage({ reference: created.reference, request, item });
+        const keyboard = buildVerificationKeyboard(created.id);
+        const tgMsg = await tx.verificationMessage.create({
+          data: {
+            verificationRequestId: created.id,
+            senderUserId: null,
+            senderLabel: "SpareAid Telegram Bot",
+            senderRole: "SYSTEM",
+            channel: "TELEGRAM",
+            direction: "OUTBOUND",
+            content: text,
+            deliveryStatus: "SENT",
+            externalChatId: link.telegramChatId,
+            createdAt: telegramMsgAt,
+          },
+        });
+        const job = await enqueueTelegramOutboxTx(tx, {
+          verificationRequestId: created.id,
+          verificationMessageId: tgMsg.id,
+          holderId: item.holderId,
+          chatId: link.telegramChatId,
+          kind: "VERIFICATION_REQUEST",
+          idempotencyKey: `vr:${created.id}:${created.reference}`,
+          payload: { text, replyMarkup: { inline_keyboard: keyboard } },
+          now,
+        });
+        outboxId = job.id;
+      }
+
+      const full = await tx.verificationRequest.findUniqueOrThrow({
         where: { id: created.id },
         include,
       });
+      return { full, outboxId };
     }, VERIFICATION_TX_OPTIONS);
+    row = createdBundle.full;
+    queuedOutboxId = createdBundle.outboxId;
     createdNew = true;
   }
 
-  // Optional Telegram notification: failures never cancel the persisted in-app request.
-  if (!link || !telegramConfig) {
+  // Optional Telegram delivery via transactional outbox: failures never cancel the in-app request.
+  if (!link || !telegramConfig || !queuedOutboxId) {
     return {
       verification: serializeVerificationForEngineer(row, now),
       reused: !createdNew,
@@ -1351,133 +1846,35 @@ export async function createVerificationRequest(
     };
   }
 
-  const text = buildVerificationMessage({
-    reference: row.reference,
-    request,
-    item,
+  const flush = await flushTelegramOutbox(db, {
+    outboxId: queuedOutboxId,
+    config: telegramConfig,
+    ignoreBackoff: true,
+    includeFailed: true,
+    immediateAttempts: telegramConfig.maxSendAttempts,
+    now,
   });
-  const keyboard = buildVerificationKeyboard(row.id);
 
-  try {
-    const delivery = await sendTelegramMessageWithRetry(telegramConfig, {
-      chatId: link.telegramChatId,
-      text,
-      replyMarkup: { inline_keyboard: keyboard },
-    });
+  const latestRow = await db.verificationRequest.findUniqueOrThrow({
+    where: { id: row.id },
+    include,
+  });
 
-    const updated = await db.$transaction(async (tx) => {
-      await tx.verificationRequest.update({
-        where: { id: row.id },
-        data: {
-          notificationStatus: "SENT",
-          notificationAttempts: { increment: delivery.attempts },
-          notificationMessageId: delivery.messageId,
-          notificationChatId: link.telegramChatId,
-          notificationSentAt: new Date(),
-          notificationError: null,
-        },
-      });
-      await tx.auditLog.create({
-        data: {
-          action: "verification.notification.sent",
-          entityType: "VerificationRequest",
-          entityId: row.id,
-          actorId: params.actor.id,
-          summary: `Telegram stock check ${row.reference} sent to holder ${item.holder.code}.`,
-          metadata: {
-            verificationRequestId: row.id,
-            reference: row.reference,
-            requestId: request.id,
-            holderId: item.holderId,
-            inventoryItemId: item.id,
-            messageId: delivery.messageId,
-            attempts: delivery.attempts,
-          },
-        },
-      });
-      await tx.verificationMessage.create({
-        data: {
-          verificationRequestId: row.id,
-          senderUserId: null,
-          senderLabel: "SpareAid Telegram Bot",
-          senderRole: "SYSTEM",
-          channel: "TELEGRAM",
-          direction: "OUTBOUND",
-          content: text,
-          deliveryStatus: "SENT",
-          externalMessageId: delivery.messageId,
-          externalChatId: link.telegramChatId,
-        },
-      });
-      return tx.verificationRequest.findUniqueOrThrow({
-        where: { id: row.id },
-        include,
-      });
-    }, VERIFICATION_TX_OPTIONS);
-
+  if (flush.sent > 0) {
     return {
-      verification: serializeVerificationForEngineer(updated, now),
+      verification: serializeVerificationForEngineer(latestRow, now),
       reused: !createdNew,
       sent: true,
       channel: "telegram",
     };
-  } catch (error) {
-    const attempts = error instanceof TelegramDeliveryError ? error.attempts : 1;
-    const safeMessage =
-      "Telegram notification failed; the verification request remains open in the SpareAid in-app queue.";
-    const failedRow = await db.$transaction(async (tx) => {
-      await tx.verificationRequest.update({
-        where: { id: row.id },
-        data: {
-          notificationStatus: "FAILED",
-          notificationAttempts: { increment: attempts },
-          notificationChatId: link.telegramChatId,
-          notificationError: safeMessage,
-        },
-      });
-      await tx.auditLog.create({
-        data: {
-          action: "verification.notification.failed",
-          entityType: "VerificationRequest",
-          entityId: row.id,
-          actorId: params.actor.id,
-          summary: `Telegram notification for ${row.reference} failed; kept active in-app for holder ${item.holder.code}.`,
-          metadata: {
-            verificationRequestId: row.id,
-            reference: row.reference,
-            requestId: request.id,
-            holderId: item.holderId,
-            inventoryItemId: item.id,
-            attempts,
-            error: safeMessage,
-          },
-        },
-      });
-      await tx.verificationMessage.create({
-        data: {
-          verificationRequestId: row.id,
-          senderUserId: null,
-          senderLabel: "SpareAid Telegram Bot",
-          senderRole: "SYSTEM",
-          channel: "TELEGRAM",
-          direction: "OUTBOUND",
-          content: safeMessage,
-          deliveryStatus: "FAILED",
-          externalChatId: link.telegramChatId,
-        },
-      });
-      return tx.verificationRequest.findUniqueOrThrow({
-        where: { id: row.id },
-        include,
-      });
-    }, VERIFICATION_TX_OPTIONS);
-
-    return {
-      verification: serializeVerificationForEngineer(failedRow, now),
-      reused: !createdNew,
-      sent: false,
-      channel: "in_app",
-      notificationWarning: safeMessage,
-    };
   }
+
+  return {
+    verification: serializeVerificationForEngineer(latestRow, now),
+    reused: !createdNew,
+    sent: false,
+    channel: "in_app",
+    notificationWarning:
+      "Telegram notification failed; the verification request remains open in the SpareAid in-app queue.",
+  };
 }

@@ -1,4 +1,6 @@
+import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { enforceRateLimit, getClientIp, rateLimitMaxFromEnv } from "~/lib/rate-limit";
 import { handleRouteError } from "~/lib/route-error";
 import { createSupabaseServerClient } from "~/lib/supabase/server";
 import { ensureProfileForAuthUser } from "~/lib/auth";
@@ -36,6 +38,27 @@ export async function POST(request: Request) {
 
     const parsed = loginSchema.safeParse(json.body);
     if (!parsed.success) return validationFailure(parsed.error);
+
+    const db = getDb();
+    const clientIp = getClientIp(request);
+    const emailKey = `${clientIp}:${parsed.data.email.toLowerCase()}`;
+    const emailLimit = await enforceRateLimit(db, {
+      scope: "auth:login:email",
+      identifier: emailKey,
+      limit: rateLimitMaxFromEnv("RATE_LIMIT_AUTH_LOGIN_MAX", 15),
+      windowMs: 5 * 60_000,
+      message: "Too many sign-in attempts for this account. Wait a few minutes before retrying.",
+    });
+    if (!emailLimit.ok) return emailLimit.response;
+
+    const ipLimit = await enforceRateLimit(db, {
+      scope: "auth:login:ip",
+      identifier: clientIp,
+      limit: rateLimitMaxFromEnv("RATE_LIMIT_AUTH_LOGIN_IP_MAX", 60),
+      windowMs: 5 * 60_000,
+      message: "Too many sign-in attempts from this address. Wait a few minutes before retrying.",
+    });
+    if (!ipLimit.ok) return ipLimit.response;
 
     const supabase = await createSupabaseServerClient();
     const { data, error } = await supabase.auth.signInWithPassword({

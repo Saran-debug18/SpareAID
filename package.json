@@ -30,6 +30,8 @@
     "test:api:telegram": "node --test tests/api.telegram.test.mjs",
     "test:telegram-crash": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/telegram-crash-safety.test.ts",
     "test:verification-inapp": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/verification-inapp.test.ts",
+    "test:telegram-bidirectional": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/telegram-bidirectional.test.ts",
+    "test:hardening": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/production-hardening.test.ts",
     "test:import-latency": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/import-latency.test.ts",
     "test:api:reservations": "node --test tests/api.reservations.test.mjs",
     "test:groq:live": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/import/groq-live.test.ts"

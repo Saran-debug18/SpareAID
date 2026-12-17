@@ -74,20 +74,82 @@ export function createPrismaMatchRepository(db: PrismaClient): MatchRepository {
       });
     },
 
-    async listInventoryForMatching(limit: number): Promise<InventoryRow[]> {
-      return db.inventoryItem.findMany({
-        where: {
-          holder: { active: true },
-          designation: { not: "" },
-        },
-        select: inventorySelect,
-        orderBy: [
-          { lastVerifiedAt: { sort: "desc", nulls: "last" } },
-          { updatedAt: "desc" },
-          { id: "asc" },
-        ],
-        take: limit,
-      });
+    async listInventoryForMatching(
+      limit: number,
+      request?: RequestRow,
+    ): Promise<InventoryRow[]> {
+      const orClauses: Record<string, unknown>[] = [];
+      if (request?.normalizedDesignation) {
+        const compact = request.normalizedDesignation.replace(/[^A-Z0-9]/g, "");
+        const firstToken = request.normalizedDesignation.split(/[\s/-]+/)[0] ?? "";
+        const digitTokens = compact.match(/\d{3,}/g) ?? [];
+
+        orClauses.push({ normalizedDesignation: request.normalizedDesignation });
+        if (firstToken.length >= 3) {
+          orClauses.push({ normalizedDesignation: { startsWith: firstToken } });
+        }
+        if (compact.length >= 4) {
+          orClauses.push({ normalizedDesignation: { startsWith: compact.slice(0, 4) } });
+        }
+        for (const digits of digitTokens) {
+          orClauses.push({ normalizedDesignation: { contains: digits } });
+        }
+      }
+      if (request && request.boreMm !== null && request.outerDiameterMm !== null) {
+        orClauses.push({
+          boreMm: request.boreMm,
+          outerDiameterMm: request.outerDiameterMm,
+          ...(request.widthMm !== null ? { widthMm: request.widthMm } : {}),
+        });
+      }
+
+      const orderBy = [
+        { lastVerifiedAt: { sort: "desc" as const, nulls: "last" as const } },
+        { updatedAt: "desc" as const },
+        { id: "asc" as const },
+      ];
+      const baseWhere = {
+        holder: { active: true },
+        designation: { not: "" },
+      };
+
+      const recentTake = Math.max(limit, 500);
+      if (orClauses.length === 0) {
+        return db.inventoryItem.findMany({
+          where: baseWhere,
+          select: inventorySelect,
+          orderBy,
+          take: recentTake,
+        });
+      }
+
+      // Fetch indexed candidate matches first so valid stock beyond the recent-item
+      // window is never dropped, while retaining recent active items so MA-1.2
+      // rejected/unavailable counts stay complete.
+      const [candidateRows, recentRows] = await Promise.all([
+        db.inventoryItem.findMany({
+          where: {
+            ...baseWhere,
+            OR: orClauses,
+          },
+          select: inventorySelect,
+          orderBy,
+          take: Math.max(limit * 5, 1000),
+        }),
+        db.inventoryItem.findMany({
+          where: baseWhere,
+          select: inventorySelect,
+          orderBy,
+          take: recentTake,
+        }),
+      ]);
+
+      const merged = new Map<string, InventoryRow>();
+      for (const row of candidateRows) merged.set(row.id, row);
+      for (const row of recentRows) {
+        if (!merged.has(row.id)) merged.set(row.id, row);
+      }
+      return Array.from(merged.values());
     },
 
     async countInactiveHolderInventory(): Promise<number> {

@@ -1,6 +1,7 @@
 import { registerEngineerWithClient } from "~/lib/auth-register";
 import { getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
+import { enforceRateLimit, getClientIp, rateLimitMaxFromEnv } from "~/lib/rate-limit";
 import { handleRouteError } from "~/lib/route-error";
 import { createSupabaseServerClient } from "~/lib/supabase/server";
 import { registerSchema } from "~/lib/validation/auth";
@@ -41,6 +42,15 @@ export async function POST(request: Request) {
     if (!parsed.success) return validationFailure(parsed.error);
 
     const db = getDb();
+    const ipLimit = await enforceRateLimit(db, {
+      scope: "auth:register:ip",
+      identifier: getClientIp(request),
+      limit: rateLimitMaxFromEnv("RATE_LIMIT_AUTH_REGISTER_MAX", 30),
+      windowMs: 10 * 60_000,
+      message: "Too many registration attempts from this address. Wait before trying again.",
+    });
+    if (!ipLimit.ok) return ipLimit.response;
+
     const supabase = await createSupabaseServerClient();
     const result = await registerEngineerWithClient(supabase, db, parsed.data);
 

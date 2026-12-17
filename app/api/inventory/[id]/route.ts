@@ -67,8 +67,7 @@ export async function GET(_request: Request, context: RouteContext) {
     if (!parsedId.success) return validationFailure(parsedId.error);
 
     const db = getDb();
-    await expireOverdueReservations(db, { inventoryItemId: parsedId.data });
-    const item = await db.inventoryItem.findUnique({
+    let item = await db.inventoryItem.findUnique({
       where: { id: parsedId.data },
       select: inventorySelect,
     });
@@ -79,6 +78,14 @@ export async function GET(_request: Request, context: RouteContext) {
 
     if (user.role === "HOLDER" && item.holderId !== user.holderId) {
       return forbidden("A holder can only read its own inventory.");
+    }
+
+    const exp = await expireOverdueReservations(db, { inventoryItemId: parsedId.data });
+    if (exp.expiredCount > 0) {
+      item = (await db.inventoryItem.findUnique({
+        where: { id: parsedId.data },
+        select: inventorySelect,
+      })) ?? item;
     }
 
     return apiSuccess(toInventoryResponse(item, 90));
@@ -112,7 +119,7 @@ export async function PATCH(request: Request, context: RouteContext) {
     const parsedId = idSchema.safeParse(params.id);
     if (!parsedId.success) return validationFailure(parsedId.error);
 
-    const json = await readJsonBody(request);
+    const json = await readJsonBody(request, { maxBytes: 64 * 1024 });
     if (!json.ok) return json.response;
 
     const parsed = inventoryUpdateSchema.safeParse(json.body);
@@ -138,6 +145,10 @@ export async function PATCH(request: Request, context: RouteContext) {
           designation: true,
           manufacturer: true,
           condition: true,
+          boreMm: true,
+          outerDiameterMm: true,
+          widthMm: true,
+          manufacturerPartNumber: true,
           recordedQuantity: true,
           confirmedQuantity: true,
           physicallyVerifiedQuantity: true,
@@ -176,6 +187,52 @@ export async function PATCH(request: Request, context: RouteContext) {
         _sum: { quantity: true },
       });
       const activeReservedSum = activeAgg._sum.quantity ?? 0;
+
+      if (
+        input.reservedQuantity !== undefined &&
+        input.reservedQuantity !== activeReservedSum
+      ) {
+        throw new ReservationServiceError(
+          409,
+          "CONFLICT",
+          activeReservedSum > 0
+            ? `Reserved quantity cannot be edited directly while active reservations (${activeReservedSum} pcs) exist.`
+            : "Reserved quantity is managed automatically by reservations and cannot be changed manually.",
+        );
+      }
+
+      if (activeReservedSum > 0) {
+        const specChanged =
+          (input.designation !== undefined &&
+            normalizeDesignation(input.designation) !==
+              normalizeDesignation(current.designation)) ||
+          (input.manufacturer !== undefined &&
+            input.manufacturer !== current.manufacturer) ||
+          (input.condition !== undefined && input.condition !== current.condition) ||
+          (input.boreMm !== undefined && input.boreMm !== current.boreMm) ||
+          (input.outerDiameterMm !== undefined &&
+            input.outerDiameterMm !== current.outerDiameterMm) ||
+          (input.widthMm !== undefined && input.widthMm !== current.widthMm) ||
+          (input.manufacturerPartNumber !== undefined &&
+            input.manufacturerPartNumber !== current.manufacturerPartNumber);
+
+        if (specChanged) {
+          throw new ReservationServiceError(
+            409,
+            "CONFLICT",
+            `Part designation, manufacturer, condition, and specifications cannot be modified while ${activeReservedSum} pcs are actively reserved.`,
+          );
+        }
+      }
+
+      const nextRecorded = input.recordedQuantity ?? current.recordedQuantity;
+      if (activeReservedSum > 0 && nextRecorded < activeReservedSum) {
+        throw new ReservationServiceError(
+          409,
+          "CONFLICT",
+          `Reported quantity cannot be lowered below active reservations (${activeReservedSum} pcs).`,
+        );
+      }
 
       const nextConfirmed = input.confirmedQuantity ?? current.confirmedQuantity;
       const nextReserved = input.reservedQuantity ?? current.reservedQuantity;
@@ -232,11 +289,14 @@ export async function PATCH(request: Request, context: RouteContext) {
           ...(input.confirmedQuantity !== undefined
             ? {
                 confirmedQuantity: input.confirmedQuantity,
-                ...(verifying ? {} : { physicallyVerifiedQuantity: null }),
+                ...(verifying
+                  ? {}
+                  : {
+                      physicallyVerifiedQuantity: null,
+                      lastVerifiedAt: null,
+                      lastVerifiedBy: null,
+                    }),
               }
-            : {}),
-          ...(input.reservedQuantity !== undefined
-            ? { reservedQuantity: input.reservedQuantity }
             : {}),
           ...(input.lastVerifiedAt !== undefined
             ? {

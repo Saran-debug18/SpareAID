@@ -383,6 +383,8 @@ export async function getDashboardOverview(
 
   // ENGINEER or ADMIN / COORDINATOR
   const isEngineer = user.role === "ENGINEER";
+  const isCoordinator = user.role === "COORDINATOR";
+  const isAdmin = user.role === "ADMIN";
   const reqScope: Prisma.SpareRequestWhereInput = isEngineer
     ? { requesterId: user.id }
     : {};
@@ -448,7 +450,32 @@ export async function getDashboardOverview(
         },
       },
     }),
-    db.spareRequest.findMany({
+    isAdmin ? db.spareRequest.findMany({
+      where: reqScope,
+      select: {
+        id: true,
+        reference: true,
+        designation: true,
+        manufacturer: true,
+        quantity: true,
+        urgency: true,
+        status: true,
+        machineLine: true,
+        updatedAt: true,
+        _count: { select: { reservations: true, verifications: true } },
+        reservations: {
+          where: { status: "ACTIVE" },
+          select: { id: true },
+        },
+        verifications: {
+          select: { status: true },
+          orderBy: { requestedAt: "desc" },
+          take: 1,
+        },
+      },
+      orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+      take: 5,
+    }) : isCoordinator ? Promise.resolve([]) : db.spareRequest.findMany({
       where: reqScope,
       select: {
         id: true,
@@ -523,7 +550,7 @@ export async function getDashboardOverview(
       INNER JOIN "Holder" h ON h."id" = i."holderId"
       WHERE h."active" = true
     `,
-    isEngineer
+    !isAdmin
       ? Promise.resolve([])
       : db.inventoryItem.findMany({
           where: { holder: { active: true } },
@@ -561,7 +588,7 @@ export async function getDashboardOverview(
     chartReservations.map((r) => r.createdAt),
   );
 
-  const inventorySnapshot: DashboardInventorySnapshot = isEngineer
+  const inventorySnapshot: DashboardInventorySnapshot = !isAdmin
     ? {
         mode: "aggregate",
         activeHolders: activeHoldersCount,
@@ -571,7 +598,7 @@ export async function getDashboardOverview(
       }
     : {
         mode: "records",
-        totalRecords: activeInventoryStats.length,
+        totalRecords: totalActiveRecords,
         needsCheck: staleNetworkRecords,
         physicallyVerifiedCount: physicallyVerifiedRecords,
         updatedToday: updatedTodayNetwork,
@@ -619,7 +646,7 @@ export async function getDashboardOverview(
         label: "Verification checks",
         value: pad2(pendingVerifCount + respondedVerifCount),
         meta: `${pendingVerifCount} pending · ${respondedVerifCount} answered`,
-        trend: "Telegram not connected",
+        trend: "In-app + optional Telegram",
       },
       {
         label: "Available stock items",

@@ -120,7 +120,7 @@ export function createMatchService(
     if (!request) throw new MatchRequestNotFoundError(requestId);
 
     const [rows, inactiveCount, verificationRows] = await Promise.all([
-      repository.listInventoryForMatching(candidateLimit),
+      repository.listInventoryForMatching(candidateLimit, request),
       repository.countInactiveHolderInventory(),
       repository.listVerificationsForRequest
         ? repository.listVerificationsForRequest(requestId)

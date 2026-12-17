@@ -61,7 +61,7 @@ export async function POST(request: Request) {
       throw error;
     }
 
-    const json = await readJsonBody(request, { maxBytes: MAX_WEBHOOK_BYTES });
+    const json = await readJsonBody(request, { maxBytes: MAX_WEBHOOK_BYTES, checkOrigin: false });
     if (!json.ok) return json.response;
 
     const parsed = parseTelegramUpdate(json.body);

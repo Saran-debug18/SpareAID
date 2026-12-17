@@ -48,6 +48,9 @@ export type VerificationQueueItem = {
   deliveryStatus: string;
   deliveryAttempts: number;
   deliverySentAt: string | null;
+  lastMessageAt?: string;
+  lastMessageSenderRole?: string | null;
+  unreadCount?: number;
   holder?: { id: string; code: string; name: string };
   request: {
     id: string;
@@ -350,8 +353,20 @@ export function VerificationConsole({
     setMessageNotice(null);
   }, [selected?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  function markAsRead(id: string) {
+    const target = items.find((row) => row.id === id);
+    if (!target || (target.unreadCount ?? 0) === 0) return;
+    setItems((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, unreadCount: 0 } : row)),
+    );
+    void fetch(`/api/verifications/${encodeURIComponent(id)}/read`, {
+      method: "POST",
+    }).catch(() => {});
+  }
+
   function selectRecord(id: string) {
     setSelectedId(id);
+    markAsRead(id);
     if (window.matchMedia("(max-width: 1023px)").matches) {
       window.setTimeout(() => {
         detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -450,12 +465,23 @@ export function VerificationConsole({
       setItems((prev) =>
         prev.map((row) =>
           row.id === selected.id
-            ? { ...row, messages: [...(row.messages ?? []), createdMsg] }
+            ? {
+                ...row,
+                unreadCount: 0,
+                lastMessageAt: createdMsg.createdAt,
+                messages: [...(row.messages ?? []), createdMsg],
+              }
             : row,
         ),
       );
       setMessageText("");
-      setMessageNotice("Note recorded in the verification timeline.");
+      setMessageNotice(
+        createdMsg.deliveryStatus === "DELIVERED"
+          ? "Message recorded in SpareAid and delivered to holder's Telegram."
+          : createdMsg.deliveryStatus === "FAILED"
+            ? "Message saved in SpareAid timeline (Telegram delivery failed and queued for retry)."
+            : "Message recorded in the verification timeline.",
+      );
     } catch {
       setMessageError("Could not reach the verification API.");
     } finally {
@@ -603,6 +629,11 @@ export function VerificationConsole({
                             <StatusPill tone={statusTone(record.status)}>
                               {statusLabel(record.status)}
                             </StatusPill>
+                            {(record.unreadCount ?? 0) > 0 ? (
+                              <span className="border border-safety/60 bg-safety/20 px-1.5 py-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal">
+                                {record.unreadCount} unread
+                              </span>
+                            ) : null}
                             <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
                               {record.responseSource ? record.responseSource : record.deliveryStatus}
                             </span>
@@ -818,7 +849,7 @@ export function VerificationConsole({
 
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/45">
-                        Updates physicallyVerifiedQuantity atomically; never reserves stock.
+                        Updates physically verified quantity atomically; never reserves stock.
                       </span>
                       <button
                         type="submit"

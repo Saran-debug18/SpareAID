@@ -13,6 +13,26 @@ export type VerificationMessage = {
   fields?: { label: string; value: string }[];
 };
 
+function deliveryBadgeText(status: string | null | undefined): string {
+  switch (status) {
+    case "DELIVERED":
+      return "Delivered";
+    case "SENT":
+    case "PENDING_TELEGRAM":
+      return "Sent";
+    case "FAILED":
+      return "Failed";
+    case "IN_APP_ONLY":
+      return "In-app only";
+    case "RECORDED":
+      return "Recorded";
+    case "EXPIRED":
+      return "Expired";
+    default:
+      return status ?? "Recorded";
+  }
+}
+
 function channelBadge(channel: VerificationMessage["channel"]) {
   if (channel === "TELEGRAM") {
     return (
@@ -46,7 +66,7 @@ function Bubble({ message }: { message: VerificationMessage }) {
           {channelBadge(message.channel ?? "SYSTEM")}
           {message.deliveryStatus ? (
             <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
-              {message.deliveryStatus}
+              {deliveryBadgeText(message.deliveryStatus)}
             </span>
           ) : null}
         </div>
@@ -135,17 +155,21 @@ function Bubble({ message }: { message: VerificationMessage }) {
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <p
             className={`flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label ${
-              fromHolder ? "text-charcoal/40" : "text-steel"
+              message.deliveryStatus === "FAILED"
+                ? "text-safety-ink"
+                : fromHolder
+                  ? "text-charcoal/40"
+                  : "text-steel"
             }`}
           >
             {fromHolder ? (
               <>
                 <Check aria-hidden="true" className="h-2.5 w-2.5" />
-                {message.deliveryStatus ?? "Recorded"}
+                {deliveryBadgeText(message.deliveryStatus)}
               </>
             ) : (
               <>
-                {message.deliveryStatus ?? "Recorded"}{" "}
+                {deliveryBadgeText(message.deliveryStatus)}{" "}
                 <Send aria-hidden="true" className="h-2.5 w-2.5" />
               </>
             )}

@@ -3,7 +3,7 @@ import { after } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { requireImportHolder, importErrorResponse } from "~/lib/import/route-helpers";
 import { getImportLimits, IMPORT_MAX_MULTIPART_OVERHEAD_BYTES } from "~/lib/import/config";
-import { serializeBatchSummary } from "~/lib/import/dto";
+import { serializeBatchSummary, STALE_IMPORT_PROCESSING_MS } from "~/lib/import/dto";
 import { listHolderImportBatches } from "~/lib/import/queries";
 import {
   parseSpreadsheet,
@@ -13,7 +13,8 @@ import {
 import { runImportProcessing } from "~/lib/import/processing-service";
 import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { getGroqConfig, GroqConfigError } from "~/lib/groq/config";
-import { apiFailure, apiSuccess } from "~/lib/http";
+import { apiFailure, apiSuccess, verifySameOriginCookieWrite } from "~/lib/http";
+import { enforceRateLimit, rateLimitMaxFromEnv } from "~/lib/rate-limit";
 
 /**
  * /api/inventory/imports
@@ -57,6 +58,9 @@ function validationFailure(message: string) {
 
 export async function POST(request: Request) {
   try {
+    const csrfError = verifySameOriginCookieWrite(request);
+    if (csrfError) return csrfError;
+
     const guard = await requireImportHolder();
     if (!guard.ok) return guard.response;
     const user = guard.user;
@@ -83,6 +87,16 @@ export async function POST(request: Request) {
         `The upload is larger than the ${mb} MB limit.`,
       );
     }
+
+    const db = getDb();
+    const rateCheck = await enforceRateLimit(db, {
+      scope: "import:upload:holder",
+      identifier: user.holderId,
+      limit: rateLimitMaxFromEnv("RATE_LIMIT_IMPORT_MAX", 30),
+      windowMs: 10 * 60_000,
+      message: "Too many import uploads in a short window. Wait a few minutes before uploading again.",
+    });
+    if (!rateCheck.ok) return rateCheck.response;
 
     const contentType = request.headers.get("content-type") ?? "";
     if (!contentType.toLowerCase().includes("multipart/form-data")) {
@@ -155,13 +169,23 @@ export async function POST(request: Request) {
     }
 
     const fileSha256 = createHash("sha256").update(buffer).digest("hex");
-    const db = getDb();
 
+    const now = new Date();
+    const staleCutoff = new Date(now.getTime() - STALE_IMPORT_PROCESSING_MS);
     const duplicate = await db.inventoryImportBatch.findFirst({
       where: {
         holderId: user.holderId,
         fileSha256,
-        status: { not: "FAILED" },
+        OR: [
+          { status: { in: ["REVIEW", "COMPLETED"] } },
+          {
+            status: { in: ["UPLOADED", "PROCESSING"] },
+            OR: [
+              { heartbeatAt: { gt: staleCutoff } },
+              { AND: [{ heartbeatAt: null }, { updatedAt: { gt: staleCutoff } }] },
+            ],
+          },
+        ],
       },
       orderBy: { createdAt: "desc" },
       select: { id: true, originalFilename: true, status: true, createdAt: true },
@@ -193,6 +217,8 @@ export async function POST(request: Request) {
           headersDetected: parsed.headersDetected,
           totalRows: parsed.rows.length,
           processedRows: 0,
+          processingStartedAt: now,
+          heartbeatAt: now,
           groqModel,
           rows: {
             create: parsed.rows.map((row) => ({

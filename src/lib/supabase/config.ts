@@ -35,6 +35,7 @@ export function getSupabaseConfig(): SupabaseConfig {
 export function supabaseCookieOptions() {
   return {
     path: "/",
+    httpOnly: true,
     sameSite: "lax" as const,
     secure: process.env.NODE_ENV === "production",
   };
