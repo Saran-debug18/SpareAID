@@ -136,7 +136,11 @@ export async function POST(request: Request, context: RouteContext) {
     const result = await createVerificationRequest(db, {
       requestId: params.data.id,
       inventoryItemId: body.data.inventoryItemId,
-      actor: { id: access.user.id, name: access.user.name },
+      actor: {
+        id: access.user.id,
+        name: access.user.name,
+        role: access.user.role,
+      },
     });
 
     return apiSuccess(result, {

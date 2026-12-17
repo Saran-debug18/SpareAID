@@ -1,5 +1,5 @@
 import { forbidden, requireSession } from "~/lib/auth";
-import { getDb } from "~/lib/db";
+import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { inventorySelect, toInventoryResponse } from "~/lib/inventory-shared";
 import { normalizeDesignation } from "~/lib/normalize";
@@ -306,7 +306,7 @@ export async function PATCH(request: Request, context: RouteContext) {
       }
 
       return item;
-    });
+    }, DEFAULT_TX_OPTIONS);
 
     return apiSuccess(toInventoryResponse(updated, 90, now));
   } catch (error) {

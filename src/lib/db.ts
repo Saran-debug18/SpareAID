@@ -48,6 +48,11 @@ function createClient(): PrismaClient {
   });
 }
 
+export const DEFAULT_TX_OPTIONS = {
+  maxWait: 15_000,
+  timeout: 15_000,
+} as const;
+
 export function getDb(): PrismaClient {
   if (!globalForPrisma.spareaidPrisma) {
     globalForPrisma.spareaidPrisma = createClient();

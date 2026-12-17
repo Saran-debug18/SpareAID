@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Check, Clock3, RefreshCw, Search, TriangleAlert, X } from "lucide-react";
+import { btn } from "@/components/app/button-styles";
 import { EmptyState } from "@/components/app/empty-state";
+import { PageHead } from "@/components/app/page-head";
 import { Panel } from "@/components/app/panel";
 import { StatusPill, type PillTone } from "@/components/app/status-pill";
 import {
@@ -63,10 +65,12 @@ export function ReservationsView({
   initialReservations,
   userRole,
   loadError,
+  noteBanner,
 }: {
   initialReservations: ReservationRecord[];
   userRole: string;
   loadError: string | null;
+  noteBanner?: ReactNode;
 }) {
   const router = useRouter();
   const [items, setItems] = useState<ReservationRecord[]>(initialReservations);
@@ -78,6 +82,10 @@ export function ReservationsView({
   const [notice, setNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number | null>(null);
   const expiredSyncRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setItems(initialReservations);
+  }, [initialReservations]);
 
   const canCancel = userRole === "ENGINEER" || userRole === "ADMIN";
   const canComplete =
@@ -220,10 +228,38 @@ export function ReservationsView({
   }
 
   return (
-    <Panel
-      title={isHolder ? "Incoming inventory reservations" : "Reservation register"}
-      meta="Live PostgreSQL · 30-minute hold window · transactional expiry"
-      bodyClassName="p-0"
+    <>
+      <PageHead
+        eyebrow="Holds / Live PostgreSQL / 30-minute window"
+        title="RESERVATIONS"
+        description={
+          isHolder
+            ? "Incoming reservations holding stock at your linked facility. Mark active holds completed when parts are collected."
+            : "Active 30-minute holds and reservation history. Overdue holds expire automatically and return allocated units to reservable stock."
+        }
+        actions={
+          isHolder ? (
+            <Link href="/inventory" className={btn.outline}>
+              Open inventory
+            </Link>
+          ) : (
+            <Link href="/requests" className={btn.outline}>
+              My requests
+            </Link>
+          )
+        }
+        meta={[
+          { label: "Active holds", value: fetchError ? "—" : String(counts.ACTIVE).padStart(2, "0") },
+          { label: "Completed", value: fetchError ? "—" : String(counts.COMPLETED).padStart(2, "0") },
+          { label: "Expired", value: fetchError ? "—" : String(counts.EXPIRED).padStart(2, "0") },
+          { label: "Cancelled", value: fetchError ? "—" : String(counts.CANCELLED).padStart(2, "0") },
+        ]}
+      />
+      {noteBanner}
+      <Panel
+        title={isHolder ? "Incoming inventory reservations" : "Reservation register"}
+        meta="Live PostgreSQL · 30-minute hold window · transactional expiry"
+        bodyClassName="p-0"
       action={
         <span className="flex items-center gap-3">
           <span className="font-mono text-[9px] uppercase tracking-label text-charcoal/45">
@@ -323,7 +359,7 @@ export function ReservationsView({
       ) : (
         <>
           <div className="hidden overflow-x-auto xl:block">
-            <table className="w-full min-w-[960px] border-collapse text-left">
+            <table className="w-full border-collapse text-left">
               <caption className="sr-only">
                 Live reservations with stock accounting, expiry countdown, and lifecycle actions.
               </caption>
@@ -341,9 +377,9 @@ export function ReservationsView({
                     <th
                       key={heading}
                       scope="col"
-                      className={`whitespace-nowrap px-4 py-2.5 font-mono text-[9px] font-normal uppercase tracking-label text-charcoal/50 ${
-                        index === 0 ? "pl-5" : ""
-                      } ${index === 6 ? "pr-5 text-right" : ""}`}
+                      className={`whitespace-nowrap px-3 py-2.5 font-mono text-[9px] font-normal uppercase tracking-label text-charcoal/50 ${
+                        index === 0 ? "pl-4" : ""
+                      } ${index === 6 ? "pr-4 text-right" : ""}`}
                     >
                       {heading}
                     </th>
@@ -382,7 +418,7 @@ export function ReservationsView({
                             : ""
                       }`}
                     >
-                      <td className="px-4 py-3 pl-5 align-top">
+                      <td className="px-3 py-3 pl-4 align-top">
                         <p className="font-mono text-[10px] uppercase tracking-label text-charcoal">
                           {reservation.reference}
                         </p>
@@ -404,7 +440,7 @@ export function ReservationsView({
                         </p>
                       </td>
 
-                      <td className="px-4 py-3 align-top">
+                      <td className="px-3 py-3 align-top">
                         <p className="font-display text-lg uppercase leading-none tracking-wide">
                           {reservation.inventoryItem.designation}
                         </p>
@@ -418,7 +454,7 @@ export function ReservationsView({
                         </p>
                       </td>
 
-                      <td className="px-4 py-3 align-top text-[12px] text-charcoal/70">
+                      <td className="px-3 py-3 align-top text-[12px] text-charcoal/70">
                         {isHolder ? (
                           <div>
                             <p className="font-medium text-charcoal">
@@ -444,11 +480,11 @@ export function ReservationsView({
                         )}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3 align-top font-mono text-[12px] tabular-nums text-charcoal">
+                      <td className="whitespace-nowrap px-3 py-3 align-top font-mono text-[12px] tabular-nums text-charcoal">
                         {String(reservation.quantity).padStart(2, "0")} pcs
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3 align-top">
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
                         {active ? (
                           <div>
                             <p
@@ -490,13 +526,13 @@ export function ReservationsView({
                         )}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3 align-top">
+                      <td className="whitespace-nowrap px-3 py-3 align-top">
                         <StatusPill tone={statusTone[reservation.status]}>
                           {reservationStatusLabel(reservation.status)}
                         </StatusPill>
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3 pr-5 align-top text-right">
+                      <td className="whitespace-nowrap px-3 py-3 pr-4 align-top text-right">
                         {active ? (
                           <div className="inline-flex flex-wrap justify-end gap-1.5">
                             {canComplete ? (
@@ -612,9 +648,10 @@ export function ReservationsView({
           Expired 30-minute holds release stock automatically and transactionally.
         </p>
         <p className="font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-          Telegram not live · holder-reported stock distinguished from physically verified
+          Holder-reported stock distinguished from physically verified
         </p>
       </div>
     </Panel>
+    </>
   );
 }

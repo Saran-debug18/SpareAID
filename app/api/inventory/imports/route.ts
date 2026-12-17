@@ -11,7 +11,7 @@ import {
   type ParsedImportFile,
 } from "~/lib/import/parse-spreadsheet";
 import { runImportProcessing } from "~/lib/import/processing-service";
-import { getDb } from "~/lib/db";
+import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { getGroqConfig, GroqConfigError } from "~/lib/groq/config";
 import { apiFailure, apiSuccess } from "~/lib/http";
 
@@ -230,7 +230,7 @@ export async function POST(request: Request) {
       });
 
       return created;
-    });
+    }, DEFAULT_TX_OPTIONS);
 
     // Do not hold the HTTP request open while Groq runs. Use Next.js `after()`
     // so serverless runtimes keep the work alive via waitUntil until REVIEW or FAILED.

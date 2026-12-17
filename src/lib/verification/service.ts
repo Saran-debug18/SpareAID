@@ -1,18 +1,23 @@
-import type { Prisma, PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient, UserRole } from "@prisma/client";
 import type { ApiErrorCode } from "../http.ts";
 import { createMatchService } from "../matching-service/service.ts";
 import { createPrismaMatchRepository } from "../matching-service/prisma-repository.ts";
+import { normalizeDesignation } from "../normalize.ts";
 import { createReference } from "../reference.ts";
 import { expireOverdueReservationsForItemTx } from "../reservations/service.ts";
 import {
   getTelegramConfig,
-  TelegramConfigError,
+  getTelegramLinkConfig,
+  TELEGRAM_DEFAULT_VERIFICATION_TTL_MINUTES,
+  type TelegramConfig,
 } from "../telegram/config.ts";
 import {
   sendTelegramMessageWithRetry,
   TelegramDeliveryError,
   type TelegramInlineKeyboard,
 } from "../telegram/client.ts";
+
+const VERIFICATION_TX_OPTIONS = { maxWait: 15_000, timeout: 15_000 } as const;
 
 /**
  * Verification request service.
@@ -68,7 +73,49 @@ export const verificationInclude = {
   },
   holder: { select: { id: true, code: true, name: true, active: true } },
   response: true,
+  messages: {
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    take: 100,
+  },
 } satisfies Prisma.VerificationRequestInclude;
+
+export type VerificationMessageRecord = Prisma.VerificationMessageGetPayload<{}>;
+
+export type VerificationMessageDto = {
+  id: string;
+  verificationRequestId: string;
+  senderUserId: string | null;
+  senderLabel: string;
+  senderRole: string;
+  channel: "IN_APP" | "TELEGRAM" | "SYSTEM";
+  direction: "OUTBOUND" | "INBOUND" | "INTERNAL";
+  content: string;
+  metadata: unknown;
+  deliveryStatus: string | null;
+  externalMessageId: string | null;
+  externalUpdateId: string | null;
+  createdAt: string;
+};
+
+export function serializeVerificationMessage(
+  msg: VerificationMessageRecord,
+): VerificationMessageDto {
+  return {
+    id: msg.id,
+    verificationRequestId: msg.verificationRequestId,
+    senderUserId: msg.senderUserId,
+    senderLabel: msg.senderLabel,
+    senderRole: msg.senderRole,
+    channel: msg.channel,
+    direction: msg.direction,
+    content: msg.content,
+    metadata: msg.metadata ?? null,
+    deliveryStatus: msg.deliveryStatus,
+    externalMessageId: msg.externalMessageId,
+    externalUpdateId: msg.externalUpdateId ? msg.externalUpdateId.toString() : null,
+    createdAt: msg.createdAt.toISOString(),
+  };
+}
 
 export type VerificationRequestWithRelations = Prisma.VerificationRequestGetPayload<{
   include: typeof verificationInclude;
@@ -148,6 +195,7 @@ export function serializeVerificationForHolder(
           respondedAt: row.response.respondedAt.toISOString(),
         }
       : null,
+    messages: row.messages.map(serializeVerificationMessage),
   };
 }
 
@@ -214,8 +262,20 @@ export async function expireOverdueVerifications(
           },
         },
       });
+      await tx.verificationMessage.create({
+        data: {
+          verificationRequestId: row.id,
+          senderUserId: null,
+          senderLabel: "SpareAid",
+          senderRole: "SYSTEM",
+          channel: "SYSTEM",
+          direction: "INTERNAL",
+          content: `Verification ${row.reference} expired without a holder answer.`,
+          deliveryStatus: "EXPIRED",
+        },
+      });
       return true;
-    });
+    }, VERIFICATION_TX_OPTIONS);
     if (changed) expired += 1;
   }
   return expired;
@@ -362,16 +422,28 @@ export function validateReportedQuantity(
 
 // --------------------------------------------------- final response ---
 
+export type VerificationTelegramLinkIdentity = {
+  id: string;
+  holderId: string;
+  telegramUserId: string;
+  telegramChatId: string;
+  telegramUsername: string | null;
+  telegramDisplayName: string | null;
+};
+
+export type VerificationInAppUserIdentity = {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  holderId: string;
+};
+
 export type FinalizeResponseInput = {
   verificationRequestId: string;
-  link: {
-    id: string;
-    holderId: string;
-    telegramUserId: string;
-    telegramChatId: string;
-    telegramUsername: string | null;
-    telegramDisplayName: string | null;
-  };
+  link?: VerificationTelegramLinkIdentity;
+  responderUser?: VerificationInAppUserIdentity;
+  externalUpdateId?: bigint | null;
   outcome: "CONFIRMED" | "PARTIALLY_AVAILABLE" | "UNAVAILABLE" | "NEEDS_CLARIFICATION";
   confirmedDesignation?: string | null;
   confirmedQuantity?: number | null;
@@ -381,10 +453,22 @@ export type FinalizeResponseInput = {
 };
 
 export class VerificationAnswerError extends Error {
-  reason: "NOT_FOUND" | "FORBIDDEN" | "EXPIRED" | "ALREADY_ANSWERED" | "NOT_PENDING";
+  reason:
+    | "NOT_FOUND"
+    | "FORBIDDEN"
+    | "EXPIRED"
+    | "ALREADY_ANSWERED"
+    | "NOT_PENDING"
+    | "VALIDATION";
 
   constructor(
-    reason: "NOT_FOUND" | "FORBIDDEN" | "EXPIRED" | "ALREADY_ANSWERED" | "NOT_PENDING",
+    reason:
+      | "NOT_FOUND"
+      | "FORBIDDEN"
+      | "EXPIRED"
+      | "ALREADY_ANSWERED"
+      | "NOT_PENDING"
+      | "VALIDATION",
     message: string,
   ) {
     super(message);
@@ -401,16 +485,41 @@ export type FinalizeVerificationOutcome =
       message: string;
     };
 
+function responderSummaryText(params: {
+  outcome: FinalizeResponseInput["outcome"];
+  confirmedDesignation?: string | null;
+  quantity: number | null;
+  confirmedCondition?: string | null;
+  note?: string | null;
+}): string {
+  const base =
+    params.outcome === "UNAVAILABLE"
+      ? "Marked stock as UNAVAILABLE (0 pcs)."
+      : params.outcome === "NEEDS_CLARIFICATION"
+        ? "Requested clarification from SpareAid / engineer. No stock changed."
+        : `${params.outcome === "PARTIALLY_AVAILABLE" ? "Partially confirmed" : "Confirmed"} ${params.quantity} pcs (${params.confirmedDesignation ?? "designation"}, ${params.confirmedCondition ?? "condition"}).`;
+  return params.note ? `${base} Note: ${params.note}` : base;
+}
+
 /**
  * Execute verification response finalization inside an existing database
- * transaction so Telegram webhook update completion, verification response,
- * inventory update, and audit logs commit or roll back atomically.
+ * transaction so either channel (Telegram webhook or in-app Holder UI)
+ * shares the exact same locking, stock rules, audit logs and timeline writes.
  */
 export async function finalizeVerificationResponseTx(
   tx: Prisma.TransactionClient,
   input: FinalizeResponseInput,
 ): Promise<FinalizeVerificationOutcome> {
   const now = input.now ?? new Date();
+  const isTelegram = Boolean(input.link);
+  const responderHolderId = input.link?.holderId ?? input.responderUser?.holderId;
+  if (!responderHolderId) {
+    return {
+      ok: false,
+      reason: "FORBIDDEN",
+      message: "No linked holder identity was provided for this verification response.",
+    };
+  }
 
   await tx.$queryRaw`
     SELECT "id" FROM "VerificationRequest" WHERE "id" = ${input.verificationRequestId} FOR UPDATE
@@ -427,12 +536,14 @@ export async function finalizeVerificationResponseTx(
   if (!row) {
     return { ok: false, reason: "NOT_FOUND", message: "Verification request not found." };
   }
-  // Holder-level authorization: the linked chat must own this request.
-  if (row.holderId !== input.link.holderId) {
+  // Holder-level authorization: only the owning holder can respond.
+  if (row.holderId !== responderHolderId) {
     return {
       ok: false,
       reason: "FORBIDDEN",
-      message: "This Telegram account is not linked to the holder for this request.",
+      message: isTelegram
+        ? "This Telegram account is not linked to the holder for this request."
+        : "You can only respond to verification requests belonging to your own holder.",
     };
   }
   if (row.status !== "PENDING") {
@@ -463,7 +574,7 @@ export async function finalizeVerificationResponseTx(
         action: "verification.expired",
         entityType: "VerificationRequest",
         entityId: row.id,
-        actorId: null,
+        actorId: input.responderUser?.id ?? null,
         summary: `Verification request ${row.reference} expired before a holder answer.`,
         metadata: {
           reference: row.reference,
@@ -472,6 +583,18 @@ export async function finalizeVerificationResponseTx(
           inventoryItemId: row.inventoryItemId,
           expiresAt: row.expiresAt.toISOString(),
         },
+      },
+    });
+    await tx.verificationMessage.create({
+      data: {
+        verificationRequestId: row.id,
+        senderUserId: null,
+        senderLabel: "SpareAid",
+        senderRole: "SYSTEM",
+        channel: "SYSTEM",
+        direction: "INTERNAL",
+        content: `Verification ${row.reference} expired before a holder response was submitted.`,
+        deliveryStatus: "EXPIRED",
       },
     });
     return {
@@ -484,7 +607,7 @@ export async function finalizeVerificationResponseTx(
   let item = row.inventoryItem;
   if (item) {
     // Serialize against concurrent reservations and expire overdue holds first
-    // so Telegram confirmation never violates reservedQuantity <= confirmedQuantity.
+    // so confirmation never violates reservedQuantity <= confirmedQuantity.
     await tx.$queryRaw`
       SELECT "id" FROM "InventoryItem" WHERE "id" = ${item.id} FOR UPDATE
     `;
@@ -501,15 +624,54 @@ export async function finalizeVerificationResponseTx(
         ? null
         : input.confirmedQuantity ?? null;
 
-  if (
-    (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") &&
-    (quantity === null || !item)
-  ) {
-    return {
-      ok: false,
-      reason: "NOT_PENDING",
-      message: "A confirmation needs a stock record and quantity.",
-    };
+  if (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") {
+    if (quantity === null || !item) {
+      return {
+        ok: false,
+        reason: "VALIDATION",
+        message: "A confirmation needs a stock record and physical quantity.",
+      };
+    }
+
+    const designation = input.confirmedDesignation?.trim() ?? "";
+    if (
+      !designation ||
+      normalizeDesignation(designation) !== normalizeDesignation(item.designation)
+    ) {
+      return {
+        ok: false,
+        reason: "VALIDATION",
+        message: `Part designation must match this stock record (${item.designation}). Use Unavailable or Need clarification if the physical part differs.`,
+      };
+    }
+
+    if (!input.confirmedCondition) {
+      return {
+        ok: false,
+        reason: "VALIDATION",
+        message: "Select the inspected condition of the stock.",
+      };
+    }
+
+    const quantityError = validateReportedQuantity(quantity, {
+      action: input.outcome === "PARTIALLY_AVAILABLE" ? "PARTIAL" : "CONFIRM",
+      requestedQuantity: row.requestedQuantity,
+      recordedQuantity: item.recordedQuantity,
+      confirmedQuantity: item.confirmedQuantity,
+      reservedQuantity: item.reservedQuantity,
+    });
+    if (quantityError) {
+      return {
+        ok: false,
+        reason:
+          quantity < item.reservedQuantity && !isTelegram
+            ? "NOT_PENDING"
+            : isTelegram
+              ? "NOT_PENDING"
+              : "VALIDATION",
+        message: quantityError,
+      };
+    }
   }
 
   if (input.outcome === "UNAVAILABLE" && item && item.reservedQuantity > 0) {
@@ -520,31 +682,29 @@ export async function finalizeVerificationResponseTx(
     };
   }
 
-  if (
-    (input.outcome === "CONFIRMED" || input.outcome === "PARTIALLY_AVAILABLE") &&
-    item &&
-    quantity !== null &&
-    quantity < item.reservedQuantity
-  ) {
-    return {
-      ok: false,
-      reason: "NOT_PENDING",
-      message: `Reported quantity (${quantity} pcs) cannot be lower than active reservations (${item.reservedQuantity} pcs).`,
-    };
-  }
-
-  const verifiedBy = formatTelegramIdentity(input.link);
-  const status = input.outcome;
+  const source = isTelegram ? "telegram" : "in_app";
+  const channel = isTelegram ? "TELEGRAM" : "IN_APP";
+  const verifiedBy = input.link
+    ? formatTelegramIdentity(input.link)
+    : `${input.responderUser!.name} (${row.holder.code})`.slice(0, 120);
+  const responderLabel = input.link
+    ? formatTelegramIdentity(input.link)
+    : input.responderUser!.name;
+  const actorId = input.responderUser?.id ?? null;
+  const cleanNote = input.note?.trim() ? input.note.trim() : null;
+  const cleanDesignation = input.confirmedDesignation?.trim()
+    ? input.confirmedDesignation.trim().replace(/\s+/g, " ").slice(0, 120)
+    : null;
 
   await tx.verificationRequest.update({
     where: { id: row.id },
     data: {
-      status,
-      confirmedDesignation: input.confirmedDesignation ?? null,
+      status: input.outcome,
+      confirmedDesignation: cleanDesignation,
       confirmedQuantity: quantity,
       confirmedCondition: input.confirmedCondition ?? null,
-      responseNote: input.note ?? null,
-      responseSource: "telegram",
+      responseNote: cleanNote,
+      responseSource: source,
       respondedAt: now,
       conversationStep: "NONE",
       conversationAction: null,
@@ -560,15 +720,16 @@ export async function finalizeVerificationResponseTx(
       verificationRequestId: row.id,
       holderId: row.holderId,
       inventoryItemId: row.inventoryItemId,
-      telegramAccountLinkId: input.link.id,
+      telegramAccountLinkId: input.link?.id ?? null,
+      responderUserId: actorId,
       outcome: input.outcome,
-      confirmedDesignation: input.confirmedDesignation ?? null,
+      confirmedDesignation: cleanDesignation,
       confirmedQuantity: quantity,
       confirmedCondition: input.confirmedCondition ?? null,
-      note: input.note ?? null,
-      source: "telegram",
-      responderTelegramUserId: input.link.telegramUserId,
-      responderTelegramChatId: input.link.telegramChatId,
+      note: cleanNote,
+      source,
+      responderTelegramUserId: input.link?.telegramUserId ?? null,
+      responderTelegramChatId: input.link?.telegramChatId ?? null,
       respondedAt: now,
     },
   });
@@ -580,8 +741,7 @@ export async function finalizeVerificationResponseTx(
       input.outcome === "PARTIALLY_AVAILABLE" ||
       input.outcome === "UNAVAILABLE"
     ) {
-      // Holder-confirmed stock. reservedQuantity is deliberately untouched:
-      // Telegram never reserves or releases stock.
+      // Holder-confirmed physical shelf check. reservedQuantity stays untouched.
       const verifiedQty =
         input.outcome === "UNAVAILABLE" ? 0 : (quantity ?? 0);
       await tx.inventoryItem.update({
@@ -602,23 +762,24 @@ export async function finalizeVerificationResponseTx(
       action: "verification.responded",
       entityType: "VerificationRequest",
       entityId: row.id,
-      actorId: null,
-      summary: `Holder ${row.holder.code} answered verification ${row.reference} via Telegram: ${input.outcome}.`,
+      actorId,
+      summary: `Holder ${row.holder.code} answered verification ${row.reference} (${source}): ${input.outcome}.`,
       metadata: {
         verificationRequestId: row.id,
         reference: row.reference,
         requestId: row.requestId,
         holderId: row.holderId,
         inventoryItemId: row.inventoryItemId,
-        telegramAccountLinkId: input.link.id,
-        telegramUserId: input.link.telegramUserId,
-        telegramChatId: input.link.telegramChatId,
+        telegramAccountLinkId: input.link?.id ?? null,
+        telegramUserId: input.link?.telegramUserId ?? null,
+        telegramChatId: input.link?.telegramChatId ?? null,
+        responderUserId: actorId,
         outcome: input.outcome,
-        confirmedDesignation: input.confirmedDesignation ?? null,
+        confirmedDesignation: cleanDesignation,
         confirmedQuantity: quantity,
         confirmedCondition: input.confirmedCondition ?? null,
-        note: input.note ?? null,
-        source: "telegram",
+        note: cleanNote,
+        source,
         respondedAt: now.toISOString(),
       },
     },
@@ -627,30 +788,60 @@ export async function finalizeVerificationResponseTx(
   if (inventoryUpdated && item) {
     await tx.auditLog.create({
       data: {
-        action: "inventory.telegram.verified",
+        action: isTelegram ? "inventory.telegram.verified" : "inventory.verified",
         entityType: "InventoryItem",
         entityId: item.id,
-        actorId: null,
-        summary: `Holder ${row.holder.code} reported stock for ${item.designation} via Telegram.`,
+        actorId,
+        summary: `Holder ${row.holder.code} verified stock for ${item.designation} (${source}).`,
         metadata: {
           inventoryItemId: item.id,
           verificationRequestId: row.id,
           reference: row.reference,
           requestId: row.requestId,
           holderId: row.holderId,
-          telegramAccountLinkId: input.link.id,
+          telegramAccountLinkId: input.link?.id ?? null,
+          responderUserId: actorId,
           outcome: input.outcome,
           confirmedQuantity: quantity,
           confirmedCondition: input.confirmedCondition ?? null,
           lastVerifiedAt: now.toISOString(),
           lastVerifiedBy: verifiedBy,
           reservedQuantity: item.reservedQuantity,
-          source: "telegram",
-          note: "Holder-reported stock. Not genuine-product verification, not interchangeability and not a reservation.",
+          source,
+          note: "Holder-verified stock. Not genuine-product verification, not interchangeability and not a reservation.",
         },
       },
     });
   }
+
+  await tx.verificationMessage.create({
+    data: {
+      verificationRequestId: row.id,
+      senderUserId: actorId,
+      senderLabel: responderLabel.slice(0, 160),
+      senderRole: "HOLDER",
+      channel,
+      direction: "INBOUND",
+      content: responderSummaryText({
+        outcome: input.outcome,
+        confirmedDesignation: cleanDesignation,
+        quantity,
+        confirmedCondition: input.confirmedCondition,
+        note: cleanNote,
+      }),
+      metadata: {
+        outcome: input.outcome,
+        confirmedDesignation: cleanDesignation,
+        confirmedQuantity: quantity,
+        confirmedCondition: input.confirmedCondition ?? null,
+        source,
+      },
+      deliveryStatus: "RECORDED",
+      externalUpdateId: input.externalUpdateId ?? null,
+      externalChatId: input.link?.telegramChatId ?? null,
+      createdAt: now,
+    },
+  });
 
   const updated = await tx.verificationRequest.findUniqueOrThrow({
     where: { id: row.id },
@@ -665,8 +856,9 @@ export async function finalizeVerificationResponse(
   input: FinalizeResponseInput,
 ): Promise<VerificationRequestWithRelations> {
   try {
-    const outcome = await db.$transaction((tx) =>
-      finalizeVerificationResponseTx(tx, input),
+    const outcome = await db.$transaction(
+      (tx) => finalizeVerificationResponseTx(tx, input),
+      VERIFICATION_TX_OPTIONS,
     );
     if (!outcome.ok) {
       throw new VerificationAnswerError(outcome.reason, outcome.message);
@@ -689,32 +881,202 @@ export async function finalizeVerificationResponse(
   }
 }
 
+export async function submitInAppVerificationResponse(
+  db: PrismaClient,
+  params: {
+    verificationRequestId: string;
+    responderUser: VerificationInAppUserIdentity;
+    outcome: FinalizeResponseInput["outcome"];
+    confirmedDesignation?: string | null;
+    confirmedQuantity?: number | null;
+    confirmedCondition?: FinalizeResponseInput["confirmedCondition"];
+    note?: string | null;
+    now?: Date;
+  },
+) {
+  try {
+    const row = await finalizeVerificationResponse(db, {
+      verificationRequestId: params.verificationRequestId,
+      responderUser: params.responderUser,
+      outcome: params.outcome,
+      confirmedDesignation: params.confirmedDesignation,
+      confirmedQuantity: params.confirmedQuantity,
+      confirmedCondition: params.confirmedCondition,
+      note: params.note,
+      now: params.now,
+    });
+    return serializeVerificationForHolder(row, params.now ?? new Date());
+  } catch (error) {
+    if (error instanceof VerificationAnswerError) {
+      const status =
+        error.reason === "NOT_FOUND"
+          ? 404
+          : error.reason === "FORBIDDEN"
+            ? 403
+            : error.reason === "VALIDATION"
+              ? 422
+              : 409;
+      const code =
+        error.reason === "NOT_FOUND"
+          ? "NOT_FOUND"
+          : error.reason === "FORBIDDEN"
+            ? "FORBIDDEN"
+            : error.reason === "VALIDATION"
+              ? "VALIDATION_ERROR"
+              : "CONFLICT";
+      throw new VerificationServiceError(status, code, error.message);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Append a message tied strictly to an existing VerificationRequest.
+ * Plain messages never alter stock quantities or verification outcomes.
+ */
+export async function postVerificationMessage(
+  db: PrismaClient,
+  params: {
+    verificationRequestId: string;
+    user: {
+      id: string;
+      name: string;
+      role: UserRole;
+      holderId: string | null;
+    };
+    content: string;
+    now?: Date;
+  },
+): Promise<VerificationMessageDto> {
+  const now = params.now ?? new Date();
+  const cleanContent = params.content.trim();
+  if (!cleanContent) {
+    throw new VerificationServiceError(
+      422,
+      "VALIDATION_ERROR",
+      "Message content cannot be empty.",
+    );
+  }
+
+  return db.$transaction(async (tx) => {
+    const vr = await tx.verificationRequest.findUnique({
+      where: { id: params.verificationRequestId },
+      select: {
+        id: true,
+        reference: true,
+        holderId: true,
+        requestId: true,
+        request: { select: { requesterId: true } },
+      },
+    });
+    if (!vr) {
+      throw new VerificationServiceError(
+        404,
+        "NOT_FOUND",
+        "Verification request not found.",
+      );
+    }
+
+    if (params.user.role === "HOLDER") {
+      if (!params.user.holderId || vr.holderId !== params.user.holderId) {
+        throw new VerificationServiceError(
+          403,
+          "FORBIDDEN",
+          "You can only comment on verification requests belonging to your own holder.",
+        );
+      }
+    } else if (params.user.role === "ENGINEER") {
+      if (vr.request.requesterId !== params.user.id) {
+        throw new VerificationServiceError(
+          403,
+          "FORBIDDEN",
+          "You can only comment on verification requests for your own spare requests.",
+        );
+      }
+    } else if (params.user.role !== "ADMIN" && params.user.role !== "COORDINATOR") {
+      throw new VerificationServiceError(
+        403,
+        "FORBIDDEN",
+        "Your role cannot post verification messages.",
+      );
+    }
+
+    const msg = await tx.verificationMessage.create({
+      data: {
+        verificationRequestId: vr.id,
+        senderUserId: params.user.id,
+        senderLabel: params.user.name.slice(0, 160),
+        senderRole: params.user.role,
+        channel: "IN_APP",
+        direction: params.user.role === "HOLDER" ? "INBOUND" : "OUTBOUND",
+        content: cleanContent,
+        deliveryStatus: "IN_APP_ONLY",
+        createdAt: now,
+      },
+    });
+
+    await tx.auditLog.create({
+      data: {
+        action: "verification.message.posted",
+        entityType: "VerificationRequest",
+        entityId: vr.id,
+        actorId: params.user.id,
+        summary: `${params.user.name} posted an in-app note on verification ${vr.reference}.`,
+        metadata: {
+          verificationRequestId: vr.id,
+          reference: vr.reference,
+          messageId: msg.id,
+          channel: "IN_APP",
+          senderRole: params.user.role,
+        },
+      },
+    });
+
+    return serializeVerificationMessage(msg);
+  }, VERIFICATION_TX_OPTIONS);
+}
+
 // ------------------------------------------------- request creation ---
 
-type Actor = { id: string; name: string };
+type Actor = { id: string; name: string; role?: UserRole };
 
 export type CreateVerificationResult = {
   verification: ReturnType<typeof serializeVerificationForEngineer>;
   reused: boolean;
   sent: boolean;
+  channel: "in_app" | "telegram";
+  notificationWarning?: string;
 };
 
-/** Create or retry a verification request for one eligible MA-1.2 match. */
+function verificationTtlMinutes(): number {
+  try {
+    return getTelegramLinkConfig().verificationTtlMinutes;
+  } catch {
+    return TELEGRAM_DEFAULT_VERIFICATION_TTL_MINUTES;
+  }
+}
+
+function optionalTelegramConfig(): TelegramConfig | null {
+  try {
+    return getTelegramConfig();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Create or retry a physical verification request for one eligible MA-1.2 match.
+ * Works completely without Telegram; when Telegram is configured and the holder
+ * has a linked chat, an optional Telegram notification is also sent without
+ * ever blocking creation or in-app handling on delivery failures.
+ */
 export async function createVerificationRequest(
   db: PrismaClient,
   params: { requestId: string; inventoryItemId: string; actor: Actor },
 ): Promise<CreateVerificationResult> {
   const now = new Date();
-
-  let config;
-  try {
-    config = getTelegramConfig();
-  } catch (error) {
-    if (error instanceof TelegramConfigError) {
-      throw new VerificationServiceError(503, "SERVICE_UNAVAILABLE", error.message);
-    }
-    throw error;
-  }
+  const ttlMinutes = verificationTtlMinutes();
+  const telegramConfig = optionalTelegramConfig();
 
   const request = await db.spareRequest.findUnique({
     where: { id: params.requestId },
@@ -785,13 +1147,6 @@ export async function createVerificationRequest(
   const link = await db.telegramAccountLink.findUnique({
     where: { holderId: item.holderId },
   });
-  if (!link) {
-    throw new VerificationServiceError(
-      409,
-      "CONFLICT",
-      `Holder ${item.holder.code} has no linked Telegram account. The holder must connect Telegram first.`,
-    );
-  }
 
   await expireOverdueVerifications(
     db,
@@ -800,10 +1155,18 @@ export async function createVerificationRequest(
   );
 
   const include = verificationInclude;
-  let existing = await db.verificationRequest.findUnique({
+  const existing = await db.verificationRequest.findUnique({
     where: { requestId_holderId: { requestId: request.id, holderId: item.holderId } },
     include,
   });
+
+  const canSendTelegram = Boolean(link && telegramConfig);
+  const actorRole =
+    params.actor.role === "ADMIN" ||
+    params.actor.role === "COORDINATOR" ||
+    params.actor.role === "HOLDER"
+      ? params.actor.role
+      : "ENGINEER";
 
   let row: VerificationRequestWithRelations;
   let createdNew = false;
@@ -818,12 +1181,13 @@ export async function createVerificationRequest(
           { verificationId: existing.id, reference: existing.reference },
         );
       }
-      if (existing.notificationStatus === "SENT") {
-        // Do not send a second notification for the same active request.
+      if (!canSendTelegram || existing.notificationStatus === "SENT") {
+        // Reuse existing active check cleanly without failing or double-sending.
         return {
           verification: serializeVerificationForEngineer(existing, now),
           reused: true,
           sent: false,
+          channel: existing.notificationStatus === "SENT" ? "telegram" : "in_app",
         };
       }
       row = existing;
@@ -837,9 +1201,7 @@ export async function createVerificationRequest(
             status: "PENDING",
             requestedQuantity: request.quantity,
             requestedAt: now,
-            expiresAt: new Date(
-              now.getTime() + config.verificationTtlMinutes * 60 * 1000,
-            ),
+            expiresAt: new Date(now.getTime() + ttlMinutes * 60 * 1000),
             confirmedDesignation: null,
             confirmedQuantity: null,
             confirmedCondition: null,
@@ -882,8 +1244,31 @@ export async function createVerificationRequest(
             },
           },
         });
-        return reset;
-      });
+        await tx.verificationMessage.create({
+          data: {
+            verificationRequestId: reset.id,
+            senderUserId: params.actor.id,
+            senderLabel: params.actor.name.slice(0, 160),
+            senderRole: actorRole,
+            channel: "IN_APP",
+            direction: "OUTBOUND",
+            content: `Physical stock verification ${reset.reference} requested for ${item.designation} (${request.quantity} pcs).`,
+            deliveryStatus: canSendTelegram ? "PENDING_TELEGRAM" : "IN_APP_ONLY",
+            metadata: {
+              reference: reset.reference,
+              requestReference: request.reference,
+              designation: item.designation,
+              requestedQuantity: request.quantity,
+              renewedFromStatus: existing.status,
+            },
+            createdAt: now,
+          },
+        });
+        return tx.verificationRequest.findUniqueOrThrow({
+          where: { id: reset.id },
+          include,
+        });
+      }, VERIFICATION_TX_OPTIONS);
       createdNew = true;
     } else {
       throw new VerificationServiceError(
@@ -904,9 +1289,7 @@ export async function createVerificationRequest(
           status: "PENDING",
           requestedQuantity: request.quantity,
           requestedAt: now,
-          expiresAt: new Date(
-            now.getTime() + config.verificationTtlMinutes * 60 * 1000,
-          ),
+          expiresAt: new Date(now.getTime() + ttlMinutes * 60 * 1000),
           notificationStatus: "NOT_SENT",
         },
         include,
@@ -931,9 +1314,41 @@ export async function createVerificationRequest(
           },
         },
       });
-      return created;
-    });
+      await tx.verificationMessage.create({
+        data: {
+          verificationRequestId: created.id,
+          senderUserId: params.actor.id,
+          senderLabel: params.actor.name.slice(0, 160),
+          senderRole: actorRole,
+          channel: "IN_APP",
+          direction: "OUTBOUND",
+          content: `Physical stock verification ${created.reference} requested for ${item.designation} (${request.quantity} pcs).`,
+          deliveryStatus: canSendTelegram ? "PENDING_TELEGRAM" : "IN_APP_ONLY",
+          metadata: {
+            reference: created.reference,
+            requestReference: request.reference,
+            designation: item.designation,
+            requestedQuantity: request.quantity,
+          },
+          createdAt: now,
+        },
+      });
+      return tx.verificationRequest.findUniqueOrThrow({
+        where: { id: created.id },
+        include,
+      });
+    }, VERIFICATION_TX_OPTIONS);
     createdNew = true;
+  }
+
+  // Optional Telegram notification: failures never cancel the persisted in-app request.
+  if (!link || !telegramConfig) {
+    return {
+      verification: serializeVerificationForEngineer(row, now),
+      reused: !createdNew,
+      sent: false,
+      channel: "in_app",
+    };
   }
 
   const text = buildVerificationMessage({
@@ -944,14 +1359,14 @@ export async function createVerificationRequest(
   const keyboard = buildVerificationKeyboard(row.id);
 
   try {
-    const delivery = await sendTelegramMessageWithRetry(config, {
+    const delivery = await sendTelegramMessageWithRetry(telegramConfig, {
       chatId: link.telegramChatId,
       text,
       replyMarkup: { inline_keyboard: keyboard },
     });
 
     const updated = await db.$transaction(async (tx) => {
-      const saved = await tx.verificationRequest.update({
+      await tx.verificationRequest.update({
         where: { id: row.id },
         data: {
           notificationStatus: "SENT",
@@ -961,7 +1376,6 @@ export async function createVerificationRequest(
           notificationSentAt: new Date(),
           notificationError: null,
         },
-        include,
       });
       await tx.auditLog.create({
         data: {
@@ -969,10 +1383,10 @@ export async function createVerificationRequest(
           entityType: "VerificationRequest",
           entityId: row.id,
           actorId: params.actor.id,
-          summary: `Telegram stock check ${saved.reference} sent to holder ${item.holder.code}.`,
+          summary: `Telegram stock check ${row.reference} sent to holder ${item.holder.code}.`,
           metadata: {
-            verificationRequestId: saved.id,
-            reference: saved.reference,
+            verificationRequestId: row.id,
+            reference: row.reference,
             requestId: request.id,
             holderId: item.holderId,
             inventoryItemId: item.id,
@@ -981,19 +1395,37 @@ export async function createVerificationRequest(
           },
         },
       });
-      return saved;
-    });
+      await tx.verificationMessage.create({
+        data: {
+          verificationRequestId: row.id,
+          senderUserId: null,
+          senderLabel: "SpareAid Telegram Bot",
+          senderRole: "SYSTEM",
+          channel: "TELEGRAM",
+          direction: "OUTBOUND",
+          content: text,
+          deliveryStatus: "SENT",
+          externalMessageId: delivery.messageId,
+          externalChatId: link.telegramChatId,
+        },
+      });
+      return tx.verificationRequest.findUniqueOrThrow({
+        where: { id: row.id },
+        include,
+      });
+    }, VERIFICATION_TX_OPTIONS);
 
     return {
       verification: serializeVerificationForEngineer(updated, now),
       reused: !createdNew,
       sent: true,
+      channel: "telegram",
     };
   } catch (error) {
     const attempts = error instanceof TelegramDeliveryError ? error.attempts : 1;
     const safeMessage =
-      "Telegram delivery failed. Check the bot configuration and try again.";
-    await db.$transaction(async (tx) => {
+      "Telegram notification failed; the verification request remains open in the SpareAid in-app queue.";
+    const failedRow = await db.$transaction(async (tx) => {
       await tx.verificationRequest.update({
         where: { id: row.id },
         data: {
@@ -1009,7 +1441,7 @@ export async function createVerificationRequest(
           entityType: "VerificationRequest",
           entityId: row.id,
           actorId: params.actor.id,
-          summary: `Telegram stock check ${row.reference} could not be sent to holder ${item.holder.code}.`,
+          summary: `Telegram notification for ${row.reference} failed; kept active in-app for holder ${item.holder.code}.`,
           metadata: {
             verificationRequestId: row.id,
             reference: row.reference,
@@ -1021,12 +1453,31 @@ export async function createVerificationRequest(
           },
         },
       });
-    });
-    throw new VerificationServiceError(
-      502,
-      "SERVICE_UNAVAILABLE",
-      `${safeMessage} The request was saved and can be retried.`,
-      { verificationId: row.id, reference: row.reference },
-    );
+      await tx.verificationMessage.create({
+        data: {
+          verificationRequestId: row.id,
+          senderUserId: null,
+          senderLabel: "SpareAid Telegram Bot",
+          senderRole: "SYSTEM",
+          channel: "TELEGRAM",
+          direction: "OUTBOUND",
+          content: safeMessage,
+          deliveryStatus: "FAILED",
+          externalChatId: link.telegramChatId,
+        },
+      });
+      return tx.verificationRequest.findUniqueOrThrow({
+        where: { id: row.id },
+        include,
+      });
+    }, VERIFICATION_TX_OPTIONS);
+
+    return {
+      verification: serializeVerificationForEngineer(failedRow, now),
+      reused: !createdNew,
+      sent: false,
+      channel: "in_app",
+      notificationWarning: safeMessage,
+    };
   }
 }

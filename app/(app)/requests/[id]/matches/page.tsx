@@ -24,7 +24,7 @@ export const metadata: Metadata = { title: "Match results" };
 export const dynamic = "force-dynamic";
 
 type LoadResult =
-  | { ok: true; data: MatchesDto }
+  | { ok: true; data: MatchesDto; role: string }
   | { ok: false; status: number; code: string; message: string };
 
 /**
@@ -47,7 +47,9 @@ async function loadMatches(requestId: string): Promise<LoadResult> {
   }
 
   try {
-    return await getAuthorizedMatches(getDb(), user, parsed.data.id);
+    const res = await getAuthorizedMatches(getDb(), user, parsed.data.id);
+    if (!res.ok) return res;
+    return { ok: true, data: res.data, role: user.role };
   } catch (error) {
     if (error instanceof MatchRequestNotFoundError) {
       return {
@@ -293,9 +295,15 @@ export default async function MatchesPage({ params }: PageProps) {
           not matches. Stock is not held by this page.
         </p>
         <div className="flex gap-2">
-          <Link href="/inventory" className={btn.outline}>
-            Inventory
-          </Link>
+          {result.role !== "ENGINEER" ? (
+            <Link href="/inventory" className={btn.outline}>
+              Inventory
+            </Link>
+          ) : (
+            <Link href="/reservations" className={btn.outline}>
+              Reservations
+            </Link>
+          )}
           <Link href="/requests" className={btn.outline}>
             Requests
           </Link>

@@ -6,7 +6,7 @@ import {
   dimensionMmSchema,
   idSchema,
   paginationSchema,
-} from "./common";
+} from "./common.ts";
 
 const quantitySchema = z.coerce
   .number({ invalid_type_error: "Enter a whole number." })

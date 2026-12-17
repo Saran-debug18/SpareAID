@@ -492,6 +492,39 @@ function finalReplyText(row: VerificationRequestWithRelations): string {
   return `Recorded for ${row.reference}: assistance requested. No stock quantity was changed. A coordinator will follow up.`;
 }
 
+async function appendTelegramTimelineTx(
+  tx: Prisma.TransactionClient,
+  params: {
+    verificationRequestId: string;
+    link: LinkRow;
+    senderRole: "HOLDER" | "SYSTEM";
+    direction: "INBOUND" | "OUTBOUND" | "INTERNAL";
+    content: string;
+    externalUpdateId?: bigint | null;
+    deliveryStatus?: string;
+    now: Date;
+  },
+): Promise<void> {
+  await tx.verificationMessage.create({
+    data: {
+      verificationRequestId: params.verificationRequestId,
+      senderUserId: null,
+      senderLabel:
+        params.senderRole === "HOLDER"
+          ? formatTelegramIdentity(params.link).slice(0, 160)
+          : "SpareAid Telegram Bot",
+      senderRole: params.senderRole,
+      channel: params.senderRole === "SYSTEM" && params.direction === "INTERNAL" ? "SYSTEM" : "TELEGRAM",
+      direction: params.direction,
+      content: params.content,
+      deliveryStatus: params.deliveryStatus ?? "RECORDED",
+      externalUpdateId: params.externalUpdateId ?? null,
+      externalChatId: params.link.telegramChatId,
+      createdAt: params.now,
+    },
+  });
+}
+
 async function safeFinalizeTx(
   tx: Prisma.TransactionClient,
   link: LinkRow,
@@ -502,6 +535,7 @@ async function safeFinalizeTx(
     confirmedQuantity?: number | null;
     confirmedCondition?: "NEW" | "USED" | "REFURBISHED" | "DAMAGED" | "UNKNOWN" | null;
     note?: string | null;
+    externalUpdateId?: bigint | null;
     now?: Date;
   },
   replies: QueuedReply[],
@@ -514,10 +548,11 @@ async function safeFinalizeTx(
   if (!outcome.ok) {
     return { ok: false, message: outcome.message };
   }
+  const replyText = finalReplyText(outcome.verification);
   replies.push({
     kind: "message",
     chatId: link.telegramChatId,
-    text: finalReplyText(outcome.verification),
+    text: replyText,
   });
   return { ok: true, row: outcome.verification };
 }
@@ -557,7 +592,7 @@ async function rejectExpiredIfNeededTx(
     },
   });
   if (expired.count === 1) {
-    await tx.auditLog.create({
+      await tx.auditLog.create({
       data: {
         action: "verification.expired",
         entityType: "VerificationRequest",
@@ -571,6 +606,19 @@ async function rejectExpiredIfNeededTx(
           inventoryItemId: row.inventoryItemId,
           expiresAt: row.expiresAt.toISOString(),
         },
+      },
+    });
+    await tx.verificationMessage.create({
+      data: {
+        verificationRequestId: row.id,
+        senderUserId: null,
+        senderLabel: "SpareAid",
+        senderRole: "SYSTEM",
+        channel: "SYSTEM",
+        direction: "INTERNAL",
+        content: `Verification ${row.reference} expired before a holder answer.`,
+        deliveryStatus: "EXPIRED",
+        createdAt: now,
       },
     });
   }
@@ -663,6 +711,7 @@ async function finalizeFromDraftTx(
   note: string | null,
   now: Date,
   replies: QueuedReply[],
+  externalUpdateId?: bigint | null,
 ): Promise<void> {
   if (
     !row.inventoryItem ||
@@ -716,6 +765,7 @@ async function finalizeFromDraftTx(
       confirmedQuantity: row.draftQuantity,
       confirmedCondition: row.draftCondition,
       note,
+      externalUpdateId,
       now,
     },
     replies,
@@ -814,12 +864,13 @@ async function handleCallbackTx(
   }
 
   if (parsed.kind === "action") {
+    const extUpdateId = BigInt(update.updateId);
     if (parsed.action === "u") {
       const result = await safeFinalizeTx(
         tx,
         link,
         row.id,
-        { outcome: "UNAVAILABLE", now },
+        { outcome: "UNAVAILABLE", externalUpdateId: extUpdateId, now },
         replies,
       );
       replies.push({
@@ -837,6 +888,7 @@ async function handleCallbackTx(
         {
           outcome: "NEEDS_CLARIFICATION",
           note: "Holder requested assistance via Telegram.",
+          externalUpdateId: extUpdateId,
           now,
         },
         replies,
@@ -877,6 +929,15 @@ async function handleCallbackTx(
       });
       return;
     }
+    await appendTelegramTimelineTx(tx, {
+      verificationRequestId: row.id,
+      link,
+      senderRole: "HOLDER",
+      direction: "INBOUND",
+      content: `Started Telegram ${action === "PARTIAL" ? "partial availability" : "availability"} confirmation.`,
+      externalUpdateId: extUpdateId,
+      now,
+    });
     replies.push({
       kind: "callback",
       callbackId: update.callbackId,
@@ -902,6 +963,17 @@ async function handleCallbackTx(
       now,
       replies,
     );
+    if (result === "ok") {
+      await appendTelegramTimelineTx(tx, {
+        verificationRequestId: row.id,
+        link,
+        senderRole: "HOLDER",
+        direction: "INBOUND",
+        content: `Reported condition via Telegram: ${parsed.condition}.`,
+        externalUpdateId: BigInt(update.updateId),
+        now,
+      });
+    }
     replies.push({
       kind: "callback",
       callbackId: update.callbackId,
@@ -933,7 +1005,7 @@ async function handleCallbackTx(
     callbackId: update.callbackId,
     text: "Note skipped.",
   });
-  await finalizeFromDraftTx(tx, link, row, null, now, replies);
+  await finalizeFromDraftTx(tx, link, row, null, now, replies, BigInt(update.updateId));
 }
 
 // ------------------------------------------------------ plain messages ---
@@ -1063,6 +1135,15 @@ async function handleMessageTx(
         conversationUpdatedAt: now,
       },
     });
+    await appendTelegramTimelineTx(tx, {
+      verificationRequestId: row.id,
+      link,
+      senderRole: "HOLDER",
+      direction: "INBOUND",
+      content: `Confirmed part designation via Telegram: ${designation}`,
+      externalUpdateId: BigInt(update.updateId),
+      now,
+    });
     const action = row.conversationAction === "PARTIAL" ? "PARTIAL" : "CONFIRM";
     replies.push({
       kind: "message",
@@ -1117,6 +1198,15 @@ async function handleMessageTx(
         conversationUpdatedAt: now,
       },
     });
+    await appendTelegramTimelineTx(tx, {
+      verificationRequestId: row.id,
+      link,
+      senderRole: "HOLDER",
+      direction: "INBOUND",
+      content: `Reported physical quantity via Telegram: ${quantity} pcs`,
+      externalUpdateId: BigInt(update.updateId),
+      now,
+    });
     replies.push({
       kind: "message",
       chatId: update.chatId,
@@ -1145,7 +1235,17 @@ async function handleMessageTx(
       now,
       replies,
     );
-    if (result !== "ok") {
+    if (result === "ok") {
+      await appendTelegramTimelineTx(tx, {
+        verificationRequestId: row.id,
+        link,
+        senderRole: "HOLDER",
+        direction: "INBOUND",
+        content: `Reported condition via Telegram: ${condition}.`,
+        externalUpdateId: BigInt(update.updateId),
+        now,
+      });
+    } else {
       replies.push({
         kind: "message",
         chatId: update.chatId,
@@ -1169,7 +1269,7 @@ async function handleMessageTx(
       }
       note = text;
     }
-    await finalizeFromDraftTx(tx, link, row, note, now, replies);
+    await finalizeFromDraftTx(tx, link, row, note, now, replies, BigInt(update.updateId));
   }
 }
 

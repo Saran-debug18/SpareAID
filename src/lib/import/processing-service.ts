@@ -61,7 +61,7 @@ async function markBatchFailed(
         ...(groqModel ? { groqModel } : {}),
       },
     });
-  });
+  }, { maxWait: 15_000, timeout: 15_000 });
 }
 
 export async function processImportBatch(

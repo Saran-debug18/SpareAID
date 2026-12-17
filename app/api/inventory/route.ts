@@ -1,5 +1,5 @@
 import { forbidden, requireSession } from "~/lib/auth";
-import { getDb } from "~/lib/db";
+import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { toInventoryResponse } from "~/lib/inventory-shared";
 import { listScopedInventory, ScopedAccessError } from "~/lib/inventory/queries";
@@ -146,7 +146,7 @@ export async function POST(request: Request) {
         input,
         source: { type: "manual" },
       });
-    });
+    }, DEFAULT_TX_OPTIONS);
 
     return apiSuccess(toInventoryResponse(created, 90), { status: 201 });
   } catch (error) {

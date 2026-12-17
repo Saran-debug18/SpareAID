@@ -1,5 +1,5 @@
 import { requireSession } from "~/lib/auth";
-import { getDb } from "~/lib/db";
+import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { ScopedAccessError } from "~/lib/inventory/queries";
 import { normalizeDesignation } from "~/lib/normalize";
@@ -141,7 +141,7 @@ export async function POST(request: Request) {
       });
 
       return spareRequest;
-    });
+    }, DEFAULT_TX_OPTIONS);
 
     return apiSuccess(created, { status: 201 });
   } catch (error) {

@@ -22,10 +22,18 @@ const reviewerSelect = {
   select: { id: true, name: true, email: true },
 } as const;
 
+const IMPORT_TX_OPTIONS = {
+  maxWait: 15_000,
+  timeout: 15_000,
+} as const;
+
 async function loadRowForReview(
   tx: Prisma.TransactionClient,
   params: { batchId: string; rowId: string; holderId: string },
 ) {
+  await tx.$queryRaw`
+    SELECT "id" FROM "InventoryImportRow" WHERE "id" = ${params.rowId} FOR UPDATE
+  `;
   const row = await tx.inventoryImportRow.findUnique({
     where: { id: params.rowId },
     include: {
@@ -60,26 +68,22 @@ async function refreshBatchStatus(
   tx: Prisma.TransactionClient,
   batchId: string,
 ): Promise<void> {
-  const batch = await tx.inventoryImportBatch.findUnique({
-    where: { id: batchId },
-    select: { status: true },
-  });
-  if (!batch) return;
-  const pending = await tx.inventoryImportRow.count({
-    where: { batchId, reviewStatus: "PENDING" },
-  });
-  const next =
-    pending === 0
-      ? "COMPLETED"
-      : batch.status === "FAILED"
-        ? "FAILED"
-        : "REVIEW";
-  if (next !== batch.status) {
-    await tx.inventoryImportBatch.update({
-      where: { id: batchId },
-      data: { status: next },
-    });
-  }
+  await tx.$executeRaw`
+    UPDATE "InventoryImportBatch"
+    SET
+      "status" = CASE
+        WHEN NOT EXISTS (
+          SELECT 1
+          FROM "InventoryImportRow"
+          WHERE "batchId" = ${batchId}
+            AND "reviewStatus" = 'PENDING'::"ImportRowReviewStatus"
+        ) THEN 'COMPLETED'::"ImportBatchStatus"
+        WHEN "status" = 'FAILED'::"ImportBatchStatus" THEN 'FAILED'::"ImportBatchStatus"
+        ELSE 'REVIEW'::"ImportBatchStatus"
+      END,
+      "updatedAt" = NOW()
+    WHERE "id" = ${batchId}
+  `;
 }
 
 function partKey(extracted: StoredExtractedData): string | null {
@@ -240,7 +244,7 @@ export async function updateImportRow(
     });
 
     return updated;
-  });
+  }, IMPORT_TX_OPTIONS);
 }
 
 export type ApproveImportRowResult = {
@@ -357,21 +361,6 @@ export async function approveImportRow(
         );
       }
 
-      const fresh = await tx.inventoryImportRow.findUnique({
-        where: { id: params.rowId },
-        select: { reviewStatus: true, batchId: true },
-      });
-      if (!fresh || fresh.batchId !== params.batchId) {
-        throw new ImportApiError(404, "NOT_FOUND", "The import row was not found.");
-      }
-      if (fresh.reviewStatus !== "PENDING") {
-        throw new ImportApiError(
-          409,
-          "CONFLICT",
-          "This row was already approved or rejected.",
-        );
-      }
-
       const item = await createInventoryItem(tx, {
         holderId: params.holderId,
         actor: params.actor,
@@ -391,8 +380,8 @@ export async function approveImportRow(
         },
       });
 
-      const claimed = await tx.inventoryImportRow.updateMany({
-        where: { id: params.rowId, reviewStatus: "PENDING" },
+      const finalRow = await tx.inventoryImportRow.update({
+        where: { id: params.rowId },
         data: {
           reviewStatus: "APPROVED",
           reviewerId: params.actor.id,
@@ -400,14 +389,8 @@ export async function approveImportRow(
           rejectionReason: null,
           inventoryItemId: item.id,
         },
+        include: { reviewer: reviewerSelect },
       });
-      if (claimed.count !== 1) {
-        throw new ImportApiError(
-          409,
-          "CONFLICT",
-          "This row was already reviewed by another request.",
-        );
-      }
 
       await tx.auditLog.create({
         data: {
@@ -433,13 +416,8 @@ export async function approveImportRow(
       });
 
       await refreshBatchStatus(tx, params.batchId);
-
-      const finalRow = await tx.inventoryImportRow.findUniqueOrThrow({
-        where: { id: params.rowId },
-        include: { reviewer: reviewerSelect },
-      });
       return { row: finalRow, item };
-    });
+    }, IMPORT_TX_OPTIONS);
   } catch (error) {
     if (error instanceof InventoryDuplicateError) {
       throw new ImportApiError(409, "CONFLICT", error.message);
@@ -505,5 +483,5 @@ export async function rejectImportRow(
 
     await refreshBatchStatus(tx, params.batchId);
     return updated;
-  });
+  }, IMPORT_TX_OPTIONS);
 }

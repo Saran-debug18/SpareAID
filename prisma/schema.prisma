@@ -97,6 +97,26 @@ enum TelegramConversationAction {
   PARTIAL
 }
 
+enum VerificationChannel {
+  IN_APP
+  TELEGRAM
+  SYSTEM
+}
+
+enum VerificationMessageSenderRole {
+  ENGINEER
+  HOLDER
+  ADMIN
+  COORDINATOR
+  SYSTEM
+}
+
+enum VerificationMessageDirection {
+  OUTBOUND
+  INBOUND
+  INTERNAL
+}
+
 enum ReservationStatus {
   ACTIVE
   COMPLETED
@@ -154,6 +174,8 @@ model User {
   importReviews         InventoryImportRow[] @relation("ImportRowsReviewed")
   telegramLinkTokens    TelegramLinkToken[] @relation("TelegramLinkTokensCreated")
   telegramLinksCreated  TelegramAccountLink[] @relation("TelegramLinksCreated")
+  verificationResponses VerificationResponse[] @relation("VerificationResponsesSubmitted")
+  verificationMessages  VerificationMessage[]  @relation("VerificationMessagesSent")
 
   @@index([role])
 }
@@ -320,6 +342,7 @@ model VerificationRequest {
   conversationUpdatedAt DateTime?
 
   response             VerificationResponse?
+  messages             VerificationMessage[]
   reservations         Reservation[]
 
   @@unique([requestId, holderId])
@@ -497,30 +520,56 @@ model TelegramUpdate {
   @@index([status, processingStartedAt])
 }
 
-/// Immutable record of a holder's Telegram verification answer.
+/// Immutable record of a holder's verification answer (in-app or Telegram).
 model VerificationResponse {
-  id                      String                     @id @default(cuid())
-  verificationRequestId   String                     @unique
-  verificationRequest     VerificationRequest        @relation(fields: [verificationRequestId], references: [id], onDelete: Cascade)
+  id                      String                      @id @default(cuid())
+  verificationRequestId   String                      @unique
+  verificationRequest     VerificationRequest         @relation(fields: [verificationRequestId], references: [id], onDelete: Cascade)
   holderId                String
-  holder                  Holder                     @relation(fields: [holderId], references: [id], onDelete: Restrict)
+  holder                  Holder                      @relation(fields: [holderId], references: [id], onDelete: Restrict)
   inventoryItemId         String?
-  inventoryItem           InventoryItem?             @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
+  inventoryItem           InventoryItem?              @relation(fields: [inventoryItemId], references: [id], onDelete: SetNull)
   telegramAccountLinkId   String?
-  telegramAccountLink     TelegramAccountLink?       @relation(fields: [telegramAccountLinkId], references: [id], onDelete: SetNull)
+  telegramAccountLink     TelegramAccountLink?        @relation(fields: [telegramAccountLinkId], references: [id], onDelete: SetNull)
+  responderUserId         String?
+  responderUser           User?                       @relation("VerificationResponsesSubmitted", fields: [responderUserId], references: [id], onDelete: SetNull)
   outcome                 VerificationResponseOutcome
-  confirmedDesignation    String?                    @db.VarChar(120)
+  confirmedDesignation    String?                     @db.VarChar(120)
   confirmedQuantity       Int?
   confirmedCondition      VerificationCondition?
-  note                    String?                    @db.Text
-  source                  String                     @default("telegram") @db.VarChar(32)
-  responderTelegramUserId String                     @db.VarChar(32)
-  responderTelegramChatId String                     @db.VarChar(32)
-  respondedAt             DateTime                   @default(now())
-  createdAt               DateTime                   @default(now())
+  note                    String?                     @db.Text
+  source                  String                      @default("in_app") @db.VarChar(32)
+  responderTelegramUserId String?                     @db.VarChar(32)
+  responderTelegramChatId String?                     @db.VarChar(32)
+  respondedAt             DateTime                    @default(now())
+  createdAt               DateTime                    @default(now())
 
   @@index([holderId, respondedAt])
   @@index([inventoryItemId])
+}
+
+/// Shared communication timeline entries attached to one VerificationRequest
+/// across IN_APP, TELEGRAM and SYSTEM channels.
+model VerificationMessage {
+  id                    String                        @id @default(cuid())
+  verificationRequestId String
+  verificationRequest   VerificationRequest           @relation(fields: [verificationRequestId], references: [id], onDelete: Cascade)
+  senderUserId          String?
+  senderUser            User?                         @relation("VerificationMessagesSent", fields: [senderUserId], references: [id], onDelete: SetNull)
+  senderLabel           String                        @db.VarChar(160)
+  senderRole            VerificationMessageSenderRole
+  channel               VerificationChannel
+  direction             VerificationMessageDirection  @default(INTERNAL)
+  content               String                        @db.Text
+  metadata              Json?
+  deliveryStatus        String?                       @db.VarChar(32)
+  externalMessageId     String?                       @db.VarChar(64)
+  externalUpdateId      BigInt?
+  externalChatId        String?                       @db.VarChar(32)
+  createdAt             DateTime                      @default(now())
+
+  @@index([verificationRequestId, createdAt])
+  @@index([externalUpdateId])
 }
 
 /// Append-only event record. Writes happen in the same transaction as the

@@ -17,7 +17,7 @@ import { initialsOf, navItemsForRole, roleLabel, routeLabels } from "@/lib/app-n
 import type { ShellUser } from "@/components/navigation/shell-user";
 import type { ActivityItemDto } from "~/lib/console/queries";
 
-type Crumb = { label: string; href: string };
+type Crumb = { label: string; href: string | null };
 
 type SearchRequestRow = {
   id: string;
@@ -42,12 +42,17 @@ function useCrumbs(): Crumb[] {
     const crumbs: Crumb[] = [];
     let href = "";
 
-    for (const segment of segments) {
+    for (let index = 0; index < segments.length; index += 1) {
+      const segment = segments[index];
       href += `/${segment}`;
       const label =
         routeLabels[segment] ??
         (segment.length <= 12 ? segment.toUpperCase() : segment);
-      crumbs.push({ label, href });
+      // `/requests/[id]` has no standalone page route; keep it as a non-link label
+      // when nested under `/requests/[id]/matches` so Link does not prefetch a 404.
+      const nonRoutableRequestId =
+        index === 1 && segments[0] === "requests" && segments.length > 2;
+      crumbs.push({ label, href: nonRoutableRequestId ? null : href });
     }
 
     if (crumbs.length === 0) return [{ label: "Overview", href: "/dashboard" }];
@@ -225,17 +230,19 @@ export function AppTopbar({
             {crumbs.map((crumb, index) => {
               const last = index === crumbs.length - 1;
               return (
-                <li key={crumb.href} className="flex min-w-0 items-center gap-2">
+                <li key={`${crumb.label}-${index}`} className="flex min-w-0 items-center gap-2">
                   {index > 0 ? (
                     <ChevronRight
                       aria-hidden="true"
                       className="h-3 w-3 shrink-0 text-charcoal/30"
                     />
                   ) : null}
-                  {last ? (
+                  {last || !crumb.href ? (
                     <span
-                      aria-current="page"
-                      className="truncate font-mono text-[10px] uppercase tracking-label text-charcoal"
+                      aria-current={last ? "page" : undefined}
+                      className={`truncate font-mono text-[10px] uppercase tracking-label ${
+                        last ? "text-charcoal" : "text-charcoal/45"
+                      }`}
                     >
                       {crumb.label}
                     </span>

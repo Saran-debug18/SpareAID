@@ -1,5 +1,5 @@
 import { requireAdmin } from "~/lib/admin-auth";
-import { getDb } from "~/lib/db";
+import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { handleRouteError } from "~/lib/route-error";
 import { adminUserAssignSchema } from "~/lib/validation/auth";
@@ -106,7 +106,7 @@ export async function POST(request: Request) {
       });
 
       return row;
-    });
+    }, DEFAULT_TX_OPTIONS);
 
     return apiSuccess(updated);
   } catch (error) {

@@ -31,29 +31,26 @@ export function SiteHeader() {
           </ul>
         </nav>
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3 sm:gap-4">
           <span className="hidden items-center gap-2 font-mono text-[10px] uppercase tracking-label text-steel xl:flex">
             <span className="h-1.5 w-1.5 bg-safety" aria-hidden="true" />
             Industrial sourcing network
           </span>
           <a
             href="/login"
-            className="hidden font-mono text-[10px] uppercase tracking-label text-steel transition-colors hover:text-ivory sm:inline"
+            className="whitespace-nowrap font-mono text-[9px] uppercase tracking-label text-steel transition-colors hover:text-ivory sm:text-[10px]"
           >
             Sign in
           </a>
-          <ActionLink href="#start" className="px-3.5 py-2.5 text-[10px] sm:px-5">
+          <ActionLink href="#start" className="px-3 py-2 text-[9px] sm:px-5 sm:py-2.5 sm:text-[10px]">
             Find a spare
           </ActionLink>
         </div>
       </div>
 
       <div className="border-t border-white/10 lg:hidden">
-        <nav
-          aria-label="Sections"
-          className="shell overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
-          <ul className="flex items-center gap-6 py-2.5">
+        <nav aria-label="Sections" className="shell">
+          <ul className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 py-2.5 sm:justify-start sm:gap-x-6">
             {links.map((link) => (
               <li key={link.href} className="shrink-0">
                 <a

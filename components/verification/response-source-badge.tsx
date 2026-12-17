@@ -1,4 +1,4 @@
-import { Radio, WifiOff } from "lucide-react";
+import { CheckCircle2, Radio, WifiOff } from "lucide-react";
 
 export function ResponseSourceBadge({
   source,
@@ -14,6 +14,17 @@ export function ResponseSourceBadge({
       >
         <Radio aria-hidden="true" className="h-2.5 w-2.5 text-safety" strokeWidth={2} />
         Telegram response
+      </span>
+    );
+  }
+
+  if (source === "in_app") {
+    return (
+      <span
+        className={`inline-flex items-center gap-1.5 border border-charcoal/35 bg-ivory px-2 py-1 font-mono text-[8px] uppercase tracking-label text-charcoal ${className}`}
+      >
+        <CheckCircle2 aria-hidden="true" className="h-2.5 w-2.5 text-safety-ink" strokeWidth={2} />
+        In-app holder response
       </span>
     );
   }

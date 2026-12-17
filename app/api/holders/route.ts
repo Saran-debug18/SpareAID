@@ -1,6 +1,6 @@
 import { requireAdmin } from "~/lib/admin-auth";
 import { requireSession } from "~/lib/auth";
-import { getDb } from "~/lib/db";
+import { DEFAULT_TX_OPTIONS, getDb } from "~/lib/db";
 import { apiFailure, apiSuccess, readJsonBody } from "~/lib/http";
 import { listPublicHolders, ScopedAccessError } from "~/lib/inventory/queries";
 import { handleRouteError } from "~/lib/route-error";
@@ -117,7 +117,7 @@ export async function POST(request: Request) {
       });
 
       return holder;
-    });
+    }, DEFAULT_TX_OPTIONS);
 
     return apiSuccess(created, { status: 201 });
   } catch (error) {

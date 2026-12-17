@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { normalizeDesignation } from "../normalize";
+import { normalizeDesignation } from "../normalize.ts";
 
 /**
  * A part designation. Letters, numbers, spaces, dots, slashes and dashes only.

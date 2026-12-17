@@ -1,20 +1,59 @@
-import { Check, Send } from "lucide-react";
+import { Check, MessageSquare, Radio, Send, Shield } from "lucide-react";
 
 export type VerificationMessage = {
+  id?: string;
   from: "request" | "holder" | "system";
+  senderLabel?: string;
+  senderRole?: string;
+  channel?: "IN_APP" | "TELEGRAM" | "SYSTEM";
+  deliveryStatus?: string | null;
+  externalRef?: string | null;
   at: string;
   text: string;
   fields?: { label: string; value: string }[];
 };
 
+function channelBadge(channel: VerificationMessage["channel"]) {
+  if (channel === "TELEGRAM") {
+    return (
+      <span className="inline-flex items-center gap-1 border border-charcoal/25 bg-charcoal/10 px-1.5 py-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal">
+        <Radio aria-hidden="true" className="h-2.5 w-2.5 text-safety-ink" />
+        Telegram
+      </span>
+    );
+  }
+  if (channel === "SYSTEM") {
+    return (
+      <span className="inline-flex items-center gap-1 border border-charcoal/15 bg-ivory px-1.5 py-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/55">
+        <Shield aria-hidden="true" className="h-2.5 w-2.5" />
+        System
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 border border-charcoal/20 bg-white px-1.5 py-0.5 font-mono text-[8px] uppercase tracking-label text-charcoal/65">
+      <MessageSquare aria-hidden="true" className="h-2.5 w-2.5" />
+      In-app
+    </span>
+  );
+}
+
 function Bubble({ message }: { message: VerificationMessage }) {
   if (message.from === "system") {
     return (
       <li className="mx-auto max-w-[92%] border border-charcoal/10 bg-ivory px-3 py-2 text-center">
-        <p className="font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/45">
+        <div className="mb-1 flex items-center justify-center gap-2">
+          {channelBadge(message.channel ?? "SYSTEM")}
+          {message.deliveryStatus ? (
+            <span className="font-mono text-[8px] uppercase tracking-label text-charcoal/40">
+              {message.deliveryStatus}
+            </span>
+          ) : null}
+        </div>
+        <p className="font-mono text-[9px] uppercase leading-relaxed tracking-label text-charcoal/60">
           {message.text}
         </p>
-        <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/30">
+        <p className="mt-1 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
           {message.at}
         </p>
       </li>
@@ -32,17 +71,21 @@ function Bubble({ message }: { message: VerificationMessage }) {
       }`}
     >
       <div className="px-3 py-2.5 sm:px-4">
-        <div className="flex items-baseline justify-between gap-3">
-          <p
-            className={`font-mono text-[8px] uppercase tracking-label ${
-              message.from === "request" ? "text-steel" : "text-charcoal/45"
-            }`}
-          >
-            {message.from === "holder" ? "Holder response" : "SpareAid check request"}
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <p
+              className={`font-mono text-[8px] uppercase tracking-label ${
+                fromHolder ? "text-charcoal/55" : "text-steel"
+              }`}
+            >
+              {message.senderLabel ?? (fromHolder ? "Holder" : "SpareAid check")}
+              {message.senderRole ? ` · ${message.senderRole}` : ""}
+            </p>
+            {channelBadge(message.channel ?? "IN_APP")}
+          </div>
           <span
             className={`font-mono text-[8px] uppercase tracking-label ${
-              message.from === "request" ? "text-steel/70" : "text-charcoal/35"
+              fromHolder ? "text-charcoal/40" : "text-steel/70"
             }`}
           >
             {message.at}
@@ -51,7 +94,7 @@ function Bubble({ message }: { message: VerificationMessage }) {
 
         <p
           className={`mt-1.5 text-[12px] leading-relaxed ${
-            message.from === "request" ? "text-ivory" : "text-charcoal"
+            fromHolder ? "text-charcoal" : "text-ivory"
           }`}
         >
           {message.text}
@@ -60,9 +103,9 @@ function Bubble({ message }: { message: VerificationMessage }) {
         {message.fields ? (
           <dl
             className={`mt-2 divide-y border-t ${
-              message.from === "request"
-                ? "divide-white/10 border-white/15"
-                : "divide-charcoal/10 border-charcoal/15"
+              fromHolder
+                ? "divide-charcoal/10 border-charcoal/15"
+                : "divide-white/10 border-white/15"
             }`}
           >
             {message.fields.map((field) => (
@@ -72,14 +115,14 @@ function Bubble({ message }: { message: VerificationMessage }) {
               >
                 <dt
                   className={`font-mono text-[8px] uppercase tracking-label ${
-                    message.from === "request" ? "text-steel" : "text-charcoal/45"
+                    fromHolder ? "text-charcoal/45" : "text-steel"
                   }`}
                 >
                   {field.label}
                 </dt>
                 <dd
                   className={`whitespace-nowrap font-mono text-[10px] uppercase tracking-label ${
-                    message.from === "request" ? "text-ivory" : "text-charcoal"
+                    fromHolder ? "text-charcoal" : "text-ivory"
                   }`}
                 >
                   {field.value}
@@ -89,16 +132,34 @@ function Bubble({ message }: { message: VerificationMessage }) {
           </dl>
         ) : null}
 
-        {fromHolder ? (
-          <p className="mt-2 flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label text-charcoal/35">
-            <Check aria-hidden="true" className="h-2.5 w-2.5" />
-            Stored in VerificationResponse
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <p
+            className={`flex items-center gap-1.5 font-mono text-[8px] uppercase tracking-label ${
+              fromHolder ? "text-charcoal/40" : "text-steel"
+            }`}
+          >
+            {fromHolder ? (
+              <>
+                <Check aria-hidden="true" className="h-2.5 w-2.5" />
+                {message.deliveryStatus ?? "Recorded"}
+              </>
+            ) : (
+              <>
+                {message.deliveryStatus ?? "Recorded"}{" "}
+                <Send aria-hidden="true" className="h-2.5 w-2.5" />
+              </>
+            )}
           </p>
-        ) : (
-          <p className="mt-2 flex items-center justify-end gap-1.5 font-mono text-[8px] uppercase tracking-label text-steel">
-            Recorded <Send aria-hidden="true" className="h-2.5 w-2.5" />
-          </p>
-        )}
+          {message.externalRef ? (
+            <span
+              className={`font-mono text-[8px] uppercase tracking-label ${
+                fromHolder ? "text-charcoal/35" : "text-steel/65"
+              }`}
+            >
+              {message.externalRef}
+            </span>
+          ) : null}
+        </div>
       </div>
     </li>
   );
@@ -125,11 +186,12 @@ export function ChatPanel({
       </div>
       <ol className="space-y-2.5 px-3 py-4 sm:px-4">
         {messages.map((message, index) => (
-          <Bubble key={`${message.at}-${index}`} message={message} />
+          <Bubble key={message.id ?? `${message.at}-${index}`} message={message} />
         ))}
       </ol>
-      <p className="border-t border-charcoal/15 px-3 py-2 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/35 sm:px-4">
-        Derived from stored VerificationRequest and VerificationResponse rows.
+      <p className="border-t border-charcoal/15 px-3 py-2 font-mono text-[8px] uppercase leading-relaxed tracking-label text-charcoal/40 sm:px-4">
+        Shared verification timeline (In-app + Telegram + System). Plain notes never
+        change inventory quantities.
       </p>
     </div>
   );
